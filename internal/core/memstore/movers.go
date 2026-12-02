@@ -420,6 +420,12 @@ func (m *Movers) Keyframe(ctx context.Context, sfc core.SurfaceKey, t core.TimeM
 
 // Live implements core.MoverStore.
 func (m *Movers) Live(ctx context.Context, sfc core.SurfaceKey, now core.TimeMs) (*core.MoverWindow, error) {
+	return m.LiveSince(ctx, sfc, now-core.LiveTrail, now)
+}
+
+// LiveSince implements core.MoverStore.
+func (m *Movers) LiveSince(ctx context.Context, sfc core.SurfaceKey, since, now core.TimeMs) (*core.MoverWindow, error) {
+	since = min(since, now)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sf, err := m.surface(sfc)
@@ -429,7 +435,7 @@ func (m *Movers) Live(ctx context.Context, sfc core.SurfaceKey, now core.TimeMs)
 	var rows []*moverRow
 	first := map[string]*moverRow{} // each journey's first row in the payload
 	for _, r := range sf.rows {
-		if r.s.T > now-core.LiveTrail && r.s.T <= now {
+		if r.s.T > since && r.s.T <= now {
 			rows = append(rows, r)
 			if f := first[r.s.Meta.ID]; f == nil || r.s.T < f.s.T {
 				first[r.s.Meta.ID] = r
@@ -446,7 +452,7 @@ func (m *Movers) Live(ctx context.Context, sfc core.SurfaceKey, now core.TimeMs)
 	for _, r := range first {
 		firsts = append(firsts, r)
 	}
-	return buildWindow(sf.key, core.WindowLive, now, core.LiveTrail, rows, sf.bodies(firsts)), nil
+	return buildWindow(sf.key, core.WindowLive, now, now-since, rows, sf.bodies(firsts)), nil
 }
 
 // Close implements core.MoverStore.

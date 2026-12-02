@@ -31,6 +31,9 @@ const (
 	MoverKeyframeEvery TimeMs = Hour
 	// LiveTrail is how far back the live mover payload keeps every sample.
 	LiveTrail TimeMs = 60 * Second
+	// LiveSinceMax is how far back a live payload asked to start at an earlier instant
+	// (MoverStore.LiveSince, the API's live.bin?since=) may reach.
+	LiveSinceMax TimeMs = 15 * Minute
 	// HandoffWindow: a gone followed by a sample of the same journey within this time is
 	// a handoff (instance crossing), not an end.
 	HandoffWindow TimeMs = 10 * Second

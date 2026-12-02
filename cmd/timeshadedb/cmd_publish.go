@@ -225,6 +225,14 @@ func runPublish(ctx context.Context, stdout, stderr io.Writer, args []string) er
 	}
 	defer p.Close()
 	quietf("publishing to %s (state %s)", dst.ID(), stateDir)
+	// Rounds start every --every (a round that runs longer delays only the next one), so
+	// live.bin is rewritten at the live_ms the catalog gives viewers.
+	var tick <-chan time.Time
+	if o.every > 0 {
+		t := time.NewTicker(o.every)
+		defer t.Stop()
+		tick = t.C
+	}
 	for {
 		st, err := p.Round(ctx)
 		fmt.Fprintf(stdout, "publish: %s\n", st)
@@ -246,7 +254,7 @@ func runPublish(ctx context.Context, stdout, stderr io.Writer, args []string) er
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(o.every):
+		case <-tick:
 		}
 	}
 }

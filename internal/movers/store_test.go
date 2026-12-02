@@ -235,6 +235,19 @@ func compareStoresBodies(t *testing.T, ctx context.Context, a, b core.MoverStore
 				la, lb = withoutFirstRails(la), withoutFirstRails(lb)
 			}
 			sameWindow(t, fmt.Sprintf("live %v at %d (horizon %d)", info.Key, now, info.Horizon), la, lb)
+			// Longer trails: from memory, across the trail memory keeps into the closed
+			// windows on disk (the publisher's live.bin?since=), and before the horizon.
+			for _, span := range []core.TimeMs{61 * core.Second, 3 * core.Minute, 7*core.Minute + 500, core.LiveSinceMax} {
+				la, err := a.LiveSince(ctx, info.Key, now-span, now)
+				if err != nil {
+					t.Fatalf("live %d since %d: %v", now, now-span, err)
+				}
+				lb, _ := b.LiveSince(ctx, info.Key, now-span, now)
+				if !liveBodies {
+					la, lb = withoutFirstRails(la), withoutFirstRails(lb)
+				}
+				sameWindow(t, fmt.Sprintf("live %v at %d since %d (horizon %d)", info.Key, now, now-span, info.Horizon), la, lb)
+			}
 		}
 		// A window that is still open and a misaligned start are not served.
 		if _, err := a.Window(ctx, info.Key, info.Horizon); !errors.Is(err, core.ErrNoVersion) {

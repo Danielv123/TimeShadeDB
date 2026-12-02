@@ -294,9 +294,11 @@ type SurfaceInfo struct {
 //     own rail pieces (RailWithBody): RailBody over the journey's rows in time order, begun
 //     at its row of the newest keyframe at or before the row (RailBody.Seed), or at its
 //     first row without one (docs/FORMAT.md 7.4).
-//   - Live(now) returns every row with now-LiveTrail < T <= now and, for every live
-//     journey whose last row is older, that last row; each journey's first row carries its
-//     body as a keyframe row does. It reads open and closed data.
+//   - LiveSince(since, now) returns every row with since < T <= now and, for every live
+//     journey whose last row is at or before since, that last row; each journey's first row
+//     carries its body as a keyframe row does. It reads open and closed data. The payload
+//     has Start now and Len now - since (since is taken as now when later).
+//   - Live(now) is LiveSince(now - LiveTrail, now).
 //   - Mover tables list one entry per distinct MoverMeta in the window, sorted by
 //     (ID, first row T); rows are sorted by (entry, T).
 type MoverStore interface {
@@ -313,5 +315,7 @@ type MoverStore interface {
 	Keyframe(ctx context.Context, sfc SurfaceKey, t TimeMs) (*MoverWindow, error)
 	// Live returns the live payload at now.
 	Live(ctx context.Context, sfc SurfaceKey, now TimeMs) (*MoverWindow, error)
+	// LiveSince returns the live payload at now with the rows after since.
+	LiveSince(ctx context.Context, sfc SurfaceKey, since, now TimeMs) (*MoverWindow, error)
 	Close() error
 }
