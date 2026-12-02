@@ -323,12 +323,31 @@ function isRail(x: Sample): boolean {
   return (x.flags & (F_RAIL | F_GONE)) === F_RAIL && !Number.isNaN(x.v) && !Number.isNaN(x.o) && x.tick !== null;
 }
 
+/** Whether sample x lists the rail pieces under its whole train: a stop sample, or the start after one (RAIL-GEOMETRY.md 8.1). */
+function wholeTrain(x: Sample, prev: Sample | null): boolean {
+  return (x.flags & F_STOP) !== 0 || (prev !== null && isRail(prev) && (prev.flags & F_STOP) !== 0);
+}
+
+/** Where railRuns() places a run's next sample from: the last placed one, or the run's first sample and its range. */
+interface Placer {
+  from: number;
+  refU: number;
+  /** The reference sample's index; the run's first sample's until one is placed. */
+  ref: number;
+  /** The run's first sample's index. */
+  first: number;
+  /** Whether a sample was placed (the reference is then on the chain at refU). */
+  placed: boolean;
+}
+
 /**
  * The rail runs of a train's track: consecutive rail samples whose pieces continue one rail
  * path. A run begins at a sample with `ru`, after a gone, a sample that is not a rail sample
- * or an end switch, and where a piece does not continue the path (a missed piece). Each
- * sample's leading joint (its centre plus half the joint distance along its orientation)
- * is projected onto the run's chain.
+ * or an end switch, where a piece does not continue the path (a missed piece), and at a stop
+ * or start sample that has no place on the path (rows were lost before it): it lists the
+ * pieces under its whole train, so it places the train by itself. Each sample's leading joint
+ * (its centre plus half the joint distance along its orientation) is projected onto the run's
+ * chain.
  */
 export function railRuns(tr: Track): RailRuns {
   if (tr.rr && tr.rr.version === tr.version) {
@@ -349,31 +368,52 @@ export function railRuns(tr: Track): RailRuns {
   let firstFrom = -Infinity;
   // the sample before the run, when the run's pieces may reach back to it (see below)
   let back = -1;
+  const placer = (first: number): Placer => ({ from: firstFrom, refU: firstTo, ref: first, first, placed: false });
+  // The rail distance of sample k on the chain (NaN: none), after the samples `pl` placed; a
+  // placed sample is the next one's reference.
+  const place = (pl: Placer, k: number): number => {
+    const x = s[k];
+    const first = k === pl.first;
+    const ref = s[pl.ref];
+    // the ticks since the reference: their tick difference only when both ticks are of one game
+    // (a crossing's source can send a sample after its destination's first, with its own tick)
+    const dt = k === pl.ref ? 0 : railTicks(tr, pl.ref, k);
+    // no further ahead than the faster end speed (plus half) allows since the last placed one,
+    // or than the run's first sample may lie
+    const to = pl.refU + 1.5 * Math.max(ref.v, x.v) * dt + 4;
+    // where the speeds put it (the mean of the two over the ticks between); the run's first
+    // sample nearest the start of its range: its pieces are the run's first, and a later pass
+    // of the same rails (a loop) comes from later samples' pieces. After a stop, the nearest
+    // match ahead of it: a parked train is not sampled, so the ticks it stood are no travel
+    // (taken as travel, they put a start sample on a later pass of a loop the chain already
+    // holds), and its start is read within 30 ticks, a few tiles on.
+    const stopped = pl.placed && ((ref.flags & F_STOP) !== 0 || ref.v === 0);
+    const expect = first ? (Number.isFinite(pl.from) ? pl.from : NaN)
+      : !Number.isFinite(pl.refU) ? NaN : stopped ? pl.refU : pl.refU + ((ref.v + x.v) / 2) * dt;
+    const [ux, uy] = orientationVector(x.o);
+    const q = chain!.project(x.x + (JOINT / 2) * ux, x.y + (JOINT / 2) * uy, pl.from, to, expect);
+    if (chain!.lastDistance > RAIL_SNAP) {
+      return NaN;
+    }
+    pl.from = q;
+    pl.refU = q;
+    pl.ref = k;
+    pl.placed = true;
+    return q;
+  };
+  // The current run placed as it grows, only to tell whether a stop or start sample has a place
+  // on it (close() places the run on its finished chain): `tried` of its members, on the chain
+  // when it had `triedPieces` pieces (its first piece becomes u = 0: placements before it moved).
+  let trial = placer(0);
+  let tried = 0;
+  let triedPieces = 0;
   const close = (): void => {
     if (!chain) {
       return;
     }
-    let from = firstFrom;
-    // each sample no further ahead than the faster end speed (plus half) allows since the last
-    // placed one, or than the run's first sample may lie
-    let refU = firstTo;
-    let ref = s[members[0]];
+    const pl = placer(members[0]);
     for (const k of members) {
-      const x = s[k];
-      const to = refU + 1.5 * Math.max(ref.v, x.v) * (x.tick! - ref.tick!) + 4;
-      // where the speeds put it (the mean of the two over the ticks between); the run's first
-      // sample nearest the start of its range: its pieces are the run's first, and a later pass
-      // of the same rails (a loop) comes from later samples' pieces
-      const expect = k === members[0] ? (Number.isFinite(from) ? from : NaN)
-        : Number.isFinite(refU) ? refU + ((ref.v + x.v) / 2) * (x.tick! - ref.tick!) : NaN;
-      const [ux, uy] = orientationVector(x.o);
-      const q = chain.project(x.x + (JOINT / 2) * ux, x.y + (JOINT / 2) * uy, from, to, expect);
-      if (chain.lastDistance <= RAIL_SNAP) {
-        u[k] = q;
-        from = q;
-        refU = q;
-        ref = x;
-      }
+      u[k] = place(pl, k);
     }
     const first = members[0];
     if (back >= 0 && !Number.isNaN(u[first])) {
@@ -405,6 +445,24 @@ export function railRuns(tr: Track): RailRuns {
         }
       }
     }
+    if (!start && wholeTrain(x, prev)) {
+      // A stop or start sample without a place on the run (rows lost before it, a sample of
+      // another instance among them, ...) begins a run of its own from the pieces under its
+      // train: a parked train is not sampled again, and would stand off its rails until it moved.
+      if (triedPieces === 0 && chain!.pieces.length > 0) {
+        trial = placer(members[0]);
+        tried = 0;
+      }
+      triedPieces = chain!.pieces.length;
+      for (; tried < members.length; tried++) {
+        place(trial, members[tried]);
+      }
+      if (Number.isNaN(place(trial, k))) {
+        start = true;
+      } else {
+        tried++;
+      }
+    }
     if (start) {
       close();
       const [ux, uy] = orientationVector(x.o);
@@ -423,6 +481,9 @@ export function railRuns(tr: Track): RailRuns {
       chains.push(chain);
       members = [];
       back = prev && isRail(prev) && (x.flags & F_END_SWITCH) === 0 ? k - 1 : -1;
+      trial = placer(k);
+      tried = 0;
+      triedPieces = chain.pieces.length;
     }
     members.push(k);
     run[k] = chains.length - 1;
@@ -493,17 +554,17 @@ function ticksPerSecond(tr: Track, k: number): number {
 }
 
 /**
- * The game ticks between rail samples k and k+1 that time the segment: their tick difference when
- * both ticks are of one game, at a rate within a factor of 4 of the samples' around them; else the
- * time between them at that rate (60 a second when unknown). Without that, a crossing whose gone was
- * lost was timed by the difference of two instances' ticks: negative, which put the head at the
- * destination's first sample at once, or far too large.
+ * The game ticks between rail samples i and j (i < j, by default j = i + 1) that time them: their
+ * tick difference when both ticks are of one game, at a rate within a factor of 4 of the samples'
+ * around them; else the time between them at that rate (60 a second when unknown). Without that,
+ * a crossing whose gone was lost was timed by the difference of two instances' ticks: negative,
+ * which put the head at the destination's first sample at once, or far too large.
  */
-function railTicks(tr: Track, k: number): number {
-  const a = tr.s[k];
-  const b = tr.s[k + 1];
+function railTicks(tr: Track, i: number, j = i + 1): number {
+  const a = tr.s[i];
+  const b = tr.s[j];
   const r = tickRate(a, b);
-  const near = rateNear(tr, k, [[k - 1, k], [k + 1, k + 2], [k - 2, k - 1], [k + 2, k + 3]]);
+  const near = rateNear(tr, i, [[i - 1, i], [j, j + 1], [i - 2, i - 1], [j + 1, j + 2]]);
   if (!Number.isNaN(r) && (Number.isNaN(near) || (r >= near / 4 && r <= near * 4))) {
     return b.tick! - a.tick!;
   }
