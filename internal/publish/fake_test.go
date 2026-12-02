@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"timeshadedb/internal/core"
+	"timeshadedb/internal/core/memstore"
+	"timeshadedb/internal/core/wire"
 )
 
 // fakeDB is a Source over a tiny synthetic database: one map, one surface, one
@@ -24,8 +27,14 @@ type fakeDB struct {
 	day0   core.TimeMs
 	latest map[core.TileCoord]core.Version // per tile (z, x, y)
 	final  bool                            // timelines final
-	liveN  int
-	gets   map[string]int
+	// mov serves live.bin as the API does (live.bin?since=) at liveNow, which every
+	// live.bin read first advances by liveStep; liveSince lists the since of each read
+	// (-1: none).
+	mov       *memstore.Movers
+	liveNow   core.TimeMs
+	liveStep  core.TimeMs
+	liveSince []core.TimeMs
+	gets      map[string]int
 	empty  bool // overlays answer no intervals
 	lister bool // implements OverlayLister through ListOverlayTiles
 	// missing answers not found for these paths (an object gone between planning and reading).
@@ -44,7 +53,10 @@ func newFakeDB() *fakeDB {
 			{Z: 0, X: 1, Y: 0}:  2,
 			{Z: -1, X: 0, Y: 0}: 2,
 		},
-		gets: map[string]int{},
+		gets:     map[string]int{},
+		mov:      memstore.NewMovers(),
+		liveNow:  day0 + 12*core.Hour,
+		liveStep: core.Second,
 	}
 }
 
@@ -140,9 +152,33 @@ func (f *fakeDB) Get(ctx context.Context, path string) (Resource, error) {
 			Keyframes: []core.TimeMs{f.day0 + 3600_000}})
 	case strings.HasPrefix(path, "movers/"+fakeSfc+"/window/"), strings.HasPrefix(path, "movers/"+fakeSfc+"/keyframe/"):
 		return bin(pad(path))
-	case path == "movers/"+fakeSfc+"/live.bin":
-		f.liveN++
-		return bin(pad(fmt.Sprintf("live %d", f.liveN)))
+	case path == "movers/"+fakeSfc+"/live.bin" || strings.HasPrefix(path, "movers/"+fakeSfc+"/live.bin?since="):
+		f.liveNow += f.liveStep
+		now := f.liveNow
+		since := now - core.LiveTrail
+		if v, ok := strings.CutPrefix(path, "movers/"+fakeSfc+"/live.bin?since="); ok {
+			t, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return Resource{}, err
+			}
+			f.liveSince = append(f.liveSince, core.TimeMs(t))
+			since = max(min(since, core.TimeMs(t)), now-core.LiveSinceMax)
+		} else {
+			f.liveSince = append(f.liveSince, -1)
+		}
+		sfc, _ := core.ParseSurfaceID(fakeSfc)
+		w, err := f.mov.LiveSince(ctx, sfc, since, now)
+		if errors.Is(err, core.ErrUnknownDatastore) {
+			w, err = &core.MoverWindow{Surface: sfc, Kind: core.WindowLive, Start: now, Len: now - since}, nil
+		}
+		if err != nil {
+			return Resource{}, err
+		}
+		b, err := wire.EncodeMoverWindow(w)
+		if err != nil {
+			return Resource{}, err
+		}
+		return bin(b)
 	case strings.HasPrefix(path, "overlays/"+fakeDS+"/"):
 		r := core.OverlayResponse{DS: fakeDS, Version: 1, Intervals: []core.Interval{}}
 		if !f.empty && path == "overlays/"+fakeDS+"/0/0.json" {

@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"timeshadedb/internal/core"
+	"timeshadedb/internal/core/wire"
 	"timeshadedb/internal/tileenc"
 )
 
@@ -80,6 +83,47 @@ type Publisher struct {
 	opt   Options
 	enc   tileenc.Encoding
 	comp  *tileenc.Compressor
+
+	// liveEnd is, per movers live.bin key, the start (now) of the payload last stored: the
+	// next round asks for the rows since then (liveSince), so that consecutive payloads
+	// leave no gap when rounds are further apart than core.LiveTrail.
+	liveMu  sync.Mutex
+	liveEnd map[string]core.TimeMs
+}
+
+// isLive says whether it is a surface's movers live.bin.
+func isLive(it *Item) bool {
+	return it.Src == "" && strings.HasPrefix(it.Key, "movers/") && strings.HasSuffix(it.Key, "/live.bin")
+}
+
+// liveSince returns the since the next read of a live.bin asks for: the start of the
+// payload stored last (none in a process's first round).
+func (p *Publisher) liveSince(key string) (core.TimeMs, bool) {
+	p.liveMu.Lock()
+	defer p.liveMu.Unlock()
+	t, ok := p.liveEnd[key]
+	return t, ok
+}
+
+// liveStored records that the live.bin payload raw is stored (or the target already
+// held it), and logs when its rows do not reach back to the previous one's end (a
+// source that ignores since, or a gap beyond core.LiveSinceMax).
+func (p *Publisher) liveStored(key string, raw []byte) {
+	start, n, err := wire.MoverWindowSpan(raw)
+	if err != nil {
+		p.opt.Logf("publish: %s: %v", key, err)
+		return
+	}
+	p.liveMu.Lock()
+	defer p.liveMu.Unlock()
+	if prev, ok := p.liveEnd[key]; ok && start-n > prev {
+		p.opt.Logf("publish: %s: the rows from %d to %d are left out (the source served %v from now %d, not since the previous payload's)",
+			key, prev, start-n, time.Duration(n)*time.Millisecond, start)
+	}
+	if p.liveEnd == nil {
+		p.liveEnd = map[string]core.TimeMs{}
+	}
+	p.liveEnd[key] = start
 }
 
 // ErrAuth is returned when the target refuses the credentials (401 or 403).
@@ -332,6 +376,9 @@ func (p *Publisher) store(ctx context.Context, it *Item) (result, int, int, erro
 	}
 	hash := objectHash(enc, ctype, it.Cache, body)
 	if had && prev.Hash == hash && prev.Immutable == it.Immutable {
+		if isLive(it) {
+			p.liveStored(it.Key, raw)
+		}
 		return resUnchanged, 0, 0, nil
 	}
 	m := Meta{ContentType: ctype, ContentEncoding: enc, CacheControl: it.Cache}
@@ -365,6 +412,9 @@ func (p *Publisher) store(ctx context.Context, it *Item) (result, int, int, erro
 	}
 	if err := p.state.Record(it.Key, record{Hash: hash, Size: int64(len(body)), Immutable: it.Immutable}); err != nil {
 		return resFatal, 0, retries, err
+	}
+	if isLive(it) {
+		p.liveStored(it.Key, raw)
 	}
 	return resUploaded, len(body), retries, nil
 }
@@ -400,7 +450,13 @@ func (p *Publisher) read(ctx context.Context, it *Item) ([]byte, string, error) 
 		}
 		return b, webContentType(it.Path), nil
 	}
-	r, err := p.src.Get(ctx, it.Path)
+	path := it.Path
+	if isLive(it) {
+		if since, ok := p.liveSince(it.Key); ok {
+			path += "?since=" + strconv.FormatInt(int64(since), 10)
+		}
+	}
+	r, err := p.src.Get(ctx, path)
 	if err != nil {
 		return nil, "", err
 	}

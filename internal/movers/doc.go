@@ -118,7 +118,9 @@
 // the windows the trail overlaps; earlier windows give each journey's newest row from
 // their index, and a train's body begins again there as at a keyframe. A live request
 // holds the trail and the trains' rows of at most two windows, however long the horizon
-// is held.
+// is held. LiveSince(since, now) is Live with the trail (since, now]: memory serves it
+// while since >= horizon - core.LiveTrail; the rows before that come from the closed
+// windows on disk, read from the keyframe at or before since as for an earlier instant.
 //
 // # Journeys and clock anchors
 //

@@ -208,6 +208,15 @@ func EncodeMoverWindow(w *core.MoverWindow) ([]byte, error) {
 	return out, nil
 }
 
+// MoverWindowSpan reads the start and length from an MVW3 body's header (a live
+// payload's start is its now, and its rows cover (start - len, start]).
+func MoverWindowSpan(b []byte) (start, length core.TimeMs, err error) {
+	if len(b) < 32 || string(b[:4]) != MagicMovers {
+		return 0, 0, fmt.Errorf("%w: not an MVW3 body", ErrFormat)
+	}
+	return core.TimeMs(int64(binary.LittleEndian.Uint64(b[8:]))), core.TimeMs(binary.LittleEndian.Uint32(b[16:])), nil
+}
+
 // DecodeMoverWindow decodes an MVW3 body. The surface is not part of the body; the
 // caller passes it from the URL.
 func DecodeMoverWindow(b []byte, sfc core.SurfaceKey) (*core.MoverWindow, error) {

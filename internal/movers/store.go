@@ -1544,10 +1544,17 @@ func (m *Store) Keyframe(ctx context.Context, sfc core.SurfaceKey, t core.TimeMs
 	return decodeFile(b, sfc)
 }
 
-// Live implements core.MoverStore. For now at or after the horizon it reads memory
-// only; for an earlier instant it rebuilds the state from the keyframe and windows on
-// disk.
+// Live implements core.MoverStore.
 func (m *Store) Live(ctx context.Context, sfc core.SurfaceKey, now core.TimeMs) (*core.MoverWindow, error) {
+	return m.LiveSince(ctx, sfc, now-core.LiveTrail, now)
+}
+
+// LiveSince implements core.MoverStore. For now at or after the horizon it reads memory
+// only, while since is within the trail memory keeps (horizon - LiveTrail); rows before
+// that are read from the closed windows on disk (liveAcross). For an earlier instant it
+// rebuilds the state from the keyframe and windows on disk.
+func (m *Store) LiveSince(ctx context.Context, sfc core.SurfaceKey, since, now core.TimeMs) (*core.MoverWindow, error) {
+	since = min(since, now)
 	m.mu.RLock()
 	s, err := m.surface(sfc)
 	if err != nil {
@@ -1556,24 +1563,45 @@ func (m *Store) Live(ctx context.Context, sfc core.SurfaceKey, now core.TimeMs) 
 	}
 	if !s.hasHorizon || now >= s.horizon {
 		defer m.mu.RUnlock()
-		return m.liveFromMemory(s, now)
+		if s.hasHorizon && since < s.horizon-core.LiveTrail {
+			return m.liveAcross(s, since, now)
+		}
+		return m.liveFromMemory(s, since, now, nil)
 	}
 	first, hasData := s.first, s.hasData
 	m.mu.RUnlock()
-	return s.liveFromDisk(m, now, first, hasData)
+	return s.liveFromDisk(m, since, now, first, hasData)
 }
 
-// liveFromMemory builds the live payload at now >= horizon from the trail and the open
-// windows. An evicted window gives each journey's newest row from its index; when one
-// holds rows the payload needs beyond that (rows of the last LiveTrail, or rows after
+// liveAcross builds the live payload at now >= horizon from since < horizon - LiveTrail:
+// the rows up to horizon - LiveTrail, which memory no longer keeps, come from the closed
+// windows on disk (with their bodies followed from the keyframe before them, as
+// liveFromDisk does), the rest from memory. Callers hold m.mu for reading, so the
+// horizon does not move in between.
+func (m *Store) liveAcross(s *surface, since, now core.TimeMs) (*core.MoverWindow, error) {
+	older, _, err := s.diskRows(m, since, s.horizon-core.LiveTrail, s.first, s.hasData)
+	if err != nil {
+		return nil, err
+	}
+	w, err := m.liveFromMemory(s, s.horizon-core.LiveTrail, now, older)
+	if err != nil {
+		return nil, err
+	}
+	w.Len = now - since
+	return w, nil
+}
+
+// liveFromMemory builds the live payload at now >= horizon from the trail rows after
+// cut (>= horizon - LiveTrail) and the open windows, after the rows older (rows at or
+// before cut read by liveAcross, in time order per journey). An evicted window gives
+// each journey's newest row from its index; when one holds rows the payload needs beyond that (rows of the last LiveTrail, or rows after
 // now), the rows of the windows the trail overlaps are read back from their logs and
 // their bodies followed again (liveExact). Eviction keeps a surface's newest windows resident, so that only happens
 // for an instant in the past or when the newest windows alone exceed the budget.
-func (m *Store) liveFromMemory(s *surface, now core.TimeMs) (*core.MoverWindow, error) {
-	cut := now - core.LiveTrail
+func (m *Store) liveFromMemory(s *surface, cut, now core.TimeMs, older []*row) (*core.MoverWindow, error) {
 	for _, w := range s.open {
 		if w.spilled && w.n > 0 && w.tmin <= now && w.tmax > cut {
-			return m.liveExact(s, now)
+			return m.liveExact(s, cut, now, older)
 		}
 	}
 	// Open rows up to now: the newest per journey, and the trail rows, deduped (for
@@ -1606,16 +1634,19 @@ func (m *Store) liveFromMemory(s *surface, now core.TimeMs) (*core.MoverWindow, 
 		}
 	}
 	sortByJourney(cand)
-	return s.livePayload(now, newest, dedupe(cand)), nil
+	return s.livePayload(cut, now, newest, dedupe(cand), older), nil
 }
 
-// livePayload assembles the live payload at now from the trail rows in (now - LiveTrail,
-// now], the open rows in that range (deduplicated, sorted by journey and t), the newest
-// open row at or before now of every journey, and the live map.
-func (s *surface) livePayload(now core.TimeMs, newest map[string]*row, recent []*row) *core.MoverWindow {
-	cut := now - core.LiveTrail
-	var rows []*row
+// livePayload assembles the live payload at now from the rows older, the trail rows in
+// (cut, now], the open rows in that range (deduplicated, sorted by journey and t), the
+// newest open row at or before now of every journey, and the live map (the last two for
+// journeys without rows in the payload).
+func (s *surface) livePayload(cut, now core.TimeMs, newest map[string]*row, recent, older []*row) *core.MoverWindow {
+	rows := append([]*row(nil), older...)
 	inTrail := map[string]bool{}
+	for _, r := range older {
+		inTrail[r.meta.ID] = true
+	}
 	i := sort.Search(len(s.trail), func(i int) bool { return s.trail[i].t > cut })
 	for ; i < len(s.trail) && s.trail[i].t <= now; i++ {
 		rows = append(rows, s.trail[i])
@@ -1635,11 +1666,11 @@ func (s *surface) livePayload(now core.TimeMs, newest map[string]*row, recent []
 			rows = append(rows, r)
 		}
 	}
-	return buildWindow(s.key, core.WindowLive, now, core.LiveTrail, firstWithBody(rows))
+	return buildWindow(s.key, core.WindowLive, now, now-cut, firstWithBody(rows))
 }
 
 // liveExact is liveFromMemory when a window the payload's trail overlaps was evicted. It
-// reads back only the windows that hold rows in (now - LiveTrail, now], evicted ones from
+// reads back only the windows that hold rows in (cut, now], evicted ones from
 // their logs (which keep no bodies), and keeps of them the trail rows and the trains'
 // rows up to now, whose bodies it follows again in time order; of the other rows only
 // each journey's newest. The windows before those give each journey's newest row from
@@ -1647,8 +1678,7 @@ func (s *surface) livePayload(now core.TimeMs, newest map[string]*row, recent []
 // keyframe row begins one (reseed). So a request holds the trail and the trains' rows of
 // at most two windows, however many windows a held horizon keeps open. Callers hold m.mu
 // for reading.
-func (m *Store) liveExact(s *surface, now core.TimeMs) (*core.MoverWindow, error) {
-	cut := now - core.LiveTrail
+func (m *Store) liveExact(s *surface, cut, now core.TimeMs, older []*row) (*core.MoverWindow, error) {
 	starts := make([]core.TimeMs, 0, len(s.open))
 	for ws, w := range s.open {
 		if w.n > 0 && w.tmin <= now {
@@ -1751,7 +1781,7 @@ func (m *Store) liveExact(s *surface, now core.TimeMs) (*core.MoverWindow, error
 		}
 		consider(r)
 	}
-	return s.livePayload(now, newest, recent), nil
+	return s.livePayload(cut, now, newest, recent, older), nil
 }
 
 // seedRails returns the rail path state a keyframe gives: each train's RailBody begun at its
@@ -1796,10 +1826,30 @@ func firstWithBody(rows []*row) []*row {
 	return rows
 }
 
-// liveFromDisk rebuilds the live payload at a closed instant now from the keyframe at
-// or before now - LiveTrail and the closed windows up to now.
-func (s *surface) liveFromDisk(m *Store, now, first core.TimeMs, hasData bool) (*core.MoverWindow, error) {
-	cut := now - core.LiveTrail
+// liveFromDisk rebuilds the live payload at a closed instant now, with the rows after cut,
+// from the keyframe at or before cut and the closed windows up to now.
+func (s *surface) liveFromDisk(m *Store, cut, now, first core.TimeMs, hasData bool) (*core.MoverWindow, error) {
+	trail, last, err := s.diskRows(m, cut, now, first, hasData)
+	if err != nil {
+		return nil, err
+	}
+	rows := trail
+	inTrail := map[string]bool{}
+	for _, r := range trail {
+		inTrail[r.meta.ID] = true
+	}
+	for id, r := range last {
+		if !inTrail[id] && !r.gone() {
+			rows = append(rows, r)
+		}
+	}
+	return buildWindow(s.key, core.WindowLive, now, now-cut, firstWithBody(rows)), nil
+}
+
+// diskRows reads the closed rows in (cut, now] (now at or before the horizon), each
+// journey's in time order, with their bodies followed from the keyframe at or before cut,
+// and each journey's last row at or before now.
+func (s *surface) diskRows(m *Store, cut, now, first core.TimeMs, hasData bool) ([]*row, map[string]*row, error) {
 	last := map[string]*row{}
 	var trail []*row
 	rs := rails{}
@@ -1812,7 +1862,7 @@ func (s *surface) liveFromDisk(m *Store, now, first core.TimeMs, hasData bool) (
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			w, err := decodeFile(b, s.key)
 			if err != nil {
@@ -1841,7 +1891,7 @@ func (s *surface) liveFromDisk(m *Store, now, first core.TimeMs, hasData bool) (
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			w, err := decodeFile(b, s.key)
 			if err != nil {
@@ -1868,17 +1918,7 @@ func (s *surface) liveFromDisk(m *Store, now, first core.TimeMs, hasData bool) (
 			}
 		}
 	}
-	rows := trail
-	inTrail := map[string]bool{}
-	for _, r := range trail {
-		inTrail[r.meta.ID] = true
-	}
-	for id, r := range last {
-		if !inTrail[id] && !r.gone() {
-			rows = append(rows, r)
-		}
-	}
-	return buildWindow(s.key, core.WindowLive, now, core.LiveTrail, firstWithBody(rows)), nil
+	return trail, last, nil
 }
 
 // Stats returns the current counters and gauges.

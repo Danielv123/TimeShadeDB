@@ -273,6 +273,20 @@ func TestMovers(t *testing.T) {
 	if mw, err := wire.DecodeMoverWindow(l.body, testSfc); err != nil || mw.Kind != core.WindowLive || mw.Start != f.clock() {
 		t.Fatalf("live %v", err)
 	}
+	// since reaches further back than LiveTrail, at most LiveSinceMax.
+	for _, c := range []struct{ since, len core.TimeMs }{
+		{f.clock() - 2*core.Minute, 2 * core.Minute},
+		{f.clock() - 10*core.Second, core.LiveTrail},
+		{f.clock() + core.Minute, core.LiveTrail},
+		{f.clock() - core.Hour, core.LiveSinceMax},
+	} {
+		l := f.get(fmt.Sprintf("/api/v3/movers/%s/live.bin?since=%d", sfcID, c.since))
+		l.wantStatus(t, 200, "live since")
+		if mw, err := wire.DecodeMoverWindow(l.body, testSfc); err != nil || mw.Start != f.clock() || mw.Len != c.len {
+			t.Fatalf("live since %d: %+v %v", c.since-f.clock(), mw, err)
+		}
+	}
+	f.get("/api/v3/movers/"+sfcID+"/live.bin?since=x").wantError(t, 400, "bad_request", "bad since")
 	f.get(fmt.Sprintf("/api/v3/movers/%s/window/%d.bin", sfcID, start+7)).wantError(t, 404, "not_found", "no window")
 	f.get("/api/v3/movers/"+sfcID+"/day/2026-10-01.json").wantError(t, 404, "not_found", "empty day")
 	f.get("/api/v3/movers/"+sfcID+"/nope/1.bin").wantError(t, 404, "not_found", "unknown kind")

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +16,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"timeshadedb/internal/core"
+	"timeshadedb/internal/core/wire"
 )
 
 // AWS's published examples ("Signature Calculations for the Authorization Header:
@@ -291,6 +294,78 @@ func TestPublishOnlyChangedObjects(t *testing.T) {
 	for path := range db.gets {
 		if strings.HasPrefix(path, "timeline/") || strings.Contains(path, "/day/") {
 			t.Errorf("final %s read again", path)
+		}
+	}
+}
+
+// TestLiveTiles checks that consecutive live.bin payloads leave no gap when rounds are
+// further apart than core.LiveTrail: each round asks for the rows since the previous
+// payload's now, so together they hold every sample; a round sooner than LiveTrail keeps
+// the plain LiveTrail, and a gap past core.LiveSinceMax is logged.
+func TestLiveTiles(t *testing.T) {
+	db := newFakeDB()
+	sfc, _ := core.ParseSurfaceID(fakeSfc)
+	meta := core.MoverMeta{ID: "car", Kind: core.KindVehicle, Force: "player", Name: "car"}
+	t0 := db.liveNow - 2*core.Minute
+	var samples []core.MoverSample
+	for i := range 40 * 60 {
+		samples = append(samples, core.MoverSample{Surface: sfc, Meta: meta, T: t0 + core.TimeMs(i)*core.Second, X: float64(i), Y: 1})
+	}
+	ctx := context.Background()
+	if _, err := db.mov.Append(ctx, samples); err != nil {
+		t.Fatal(err)
+	}
+	s3 := newFakeS3(t)
+	var logs []string
+	var mu sync.Mutex
+	p, _ := newTestPublisher(t, db, s3.target(t), t.TempDir(), Options{NoOverlays: true, Logf: func(f string, a ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(f, a...))
+		mu.Unlock()
+	}})
+	seen := map[core.TimeMs]bool{}
+	var prev *core.MoverWindow
+	for i, step := range []core.TimeMs{core.Second, 64 * core.Second, 64 * core.Second, 5 * core.Minute, 30 * core.Second, 64 * core.Second, 20 * core.Minute} {
+		db.mu.Lock()
+		db.liveStep = step
+		db.mu.Unlock()
+		if _, err := p.Round(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w, err := wire.DecodeMoverWindow(gunzipIf(t, s3.objects["movers/m.s/live.bin"]), sfc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asked := db.liveSince[len(db.liveSince)-1]
+		want := max(step, core.LiveTrail)
+		switch {
+		case i == 0:
+			if asked != -1 || w.Len != core.LiveTrail {
+				t.Fatalf("first round: since %d, len %d", asked, w.Len)
+			}
+		case asked != prev.Start:
+			t.Fatalf("round %d asked since %d, the previous payload ended at %d", i, asked, prev.Start)
+		case step > core.LiveSinceMax:
+			if w.Len != core.LiveSinceMax || len(logs) != 1 || !strings.Contains(logs[0], "left out") {
+				t.Fatalf("round %d: len %d, logs %q", i, w.Len, logs)
+			}
+			continue
+		case w.Len != want || w.Start-w.Len > prev.Start:
+			t.Fatalf("round %d (%v later): len %d, starts %d after the previous end", i, step, w.Len, w.Start-w.Len-prev.Start)
+		}
+		if len(logs) != 0 {
+			t.Fatalf("round %d logged %q", i, logs)
+		}
+		for _, r := range w.Rows {
+			seen[r.T] = true
+		}
+		prev = w
+	}
+	// Every sample from the first payload's trail to the last tiled payload's now.
+	start := t0 + 2*core.Minute + core.Second - core.LiveTrail
+	for _, s := range samples {
+		if s.T > start && s.T <= prev.Start && !seen[s.T] {
+			t.Fatalf("sample at %d (%d after the first payload's start) is in no payload", s.T, s.T-start)
 		}
 	}
 }

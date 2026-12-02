@@ -27,7 +27,7 @@ func mvwDecoder() *zstd.Decoder {
 	return mvwDec
 }
 
-// GET movers/{sfc}/day/{date}.json | window/{start}.bin | keyframe/{t}.bin | live.bin
+// GET movers/{sfc}/day/{date}.json | window/{start}.bin | keyframe/{t}.bin | live.bin[?since=]
 func (s *Server) serveMovers(ctx context.Context, w http.ResponseWriter, r *http.Request, tail string) (int, error) {
 	id, rest, ok := strings.Cut(tail, "/")
 	if !ok || id == "" {
@@ -39,7 +39,17 @@ func (s *Server) serveMovers(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	enc := tileenc.Negotiate(r.Header.Get("Accept-Encoding"))
 	if rest == "live.bin" {
-		mw, err := s.cfg.Movers.Live(ctx, sfc, s.cfg.Clock())
+		now := s.cfg.Clock()
+		since := now - core.LiveTrail
+		if v := r.URL.Query().Get("since"); v != "" {
+			t, err := parseTime(v)
+			if err != nil {
+				return 0, err
+			}
+			// since only reaches further back than the last LiveTrail, at most LiveSinceMax
+			since = max(min(since, t), now-core.LiveSinceMax)
+		}
+		mw, err := s.cfg.Movers.LiveSince(ctx, sfc, since, now)
 		if err != nil {
 			return 0, err
 		}
