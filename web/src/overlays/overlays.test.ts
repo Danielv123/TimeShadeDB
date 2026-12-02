@@ -113,3 +113,12 @@ test("the feed retries failed tiles after a backoff, also in history; missing ti
   feed.query(view, T0 + 10_000, false, kinds);
   assert.equal(calls.length, 3, "a loaded history tile stays cached");
 });
+
+test("tag icons are 4x a recipe icon, never under the minimum", async () => {
+  const { tagIconSize, recipeIconSize, TAG_ICON, RECIPE_ICON } = await import("./layers.ts");
+  assert.equal(tagIconSize(0.5), TAG_ICON, "zoomed out: the minimum");
+  assert.equal(TAG_ICON, 96);
+  assert.equal(tagIconSize(9), 4 * recipeIconSize(9), "next to machines: 4x their recipes");
+  assert.equal(tagIconSize(32), 4 * RECIPE_ICON);
+  assert.equal(recipeIconSize(32), RECIPE_ICON);
+});

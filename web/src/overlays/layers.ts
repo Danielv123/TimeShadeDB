@@ -16,6 +16,11 @@ import { recipeIcon } from "./icons";
 /** Tags show from this zoom (CSS px per tile) in; recipes once a 3-tile machine is 8 px. */
 export const TAG_SCALE = 0.5;
 export const RECIPE_SCALE = 8 / 3;
+/** Tag icons (chart tags, display panels) are TAG_ICON_SCALE times a recipe icon, at least TAG_ICON_SCALE x 24 CSS px. */
+export const TAG_ICON_SCALE = 4;
+export const TAG_ICON = TAG_ICON_SCALE * 24;
+/** Recipe icons are a 3-tile machine wide, at most this many CSS px. */
+export const RECIPE_ICON = 32;
 /** Rails (debug layer) show from this zoom in. */
 export const RAIL_SCALE = 2;
 /** Instance names show from this zoom in. */
@@ -25,8 +30,21 @@ function screen(f: FrameState, x: number, y: number): [number, number] {
   return [(x - f.camera.x) * f.camera.scale + f.viewport.width / 2, (y - f.camera.y) * f.camera.scale + f.viewport.height / 2];
 }
 
-function label(ctx: CanvasRenderingContext2D, text: string, x: number, y: number): void {
-  ctx.font = "12px sans-serif";
+/** A recipe icon's size at zoom `scale`: the machine's width, at most RECIPE_ICON. */
+export function recipeIconSize(scale: number): number {
+  return Math.min(RECIPE_ICON, 3 * scale);
+}
+
+/**
+ * A tag icon's size at zoom `scale`: TAG_ICON_SCALE times a recipe icon (or 24 px when that
+ * is smaller), so a chart tag or display panel stands out next to machines.
+ */
+export function tagIconSize(scale: number): number {
+  return TAG_ICON_SCALE * Math.max(24, recipeIconSize(scale));
+}
+
+function label(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, px = 12): void {
+  ctx.font = `${px}px sans-serif`;
   ctx.textBaseline = "middle";
   ctx.lineWidth = 3;
   ctx.strokeStyle = "#000";
@@ -80,7 +98,7 @@ abstract class IntervalLayer implements MapLayer {
 
   protected abstract drawItems(ctx: CanvasRenderingContext2D, frame: FrameState, items: Interval[]): void;
 
-  /** An icon `size` px square at (sx, sy), or its name as text without a sprite; then `text`. */
+  /** An icon `size` px square at (sx, sy), or its name as text without a sprite; then `text`, a quarter of the icon's size (12 to 32 px). */
   protected mark(ctx: CanvasRenderingContext2D, sx: number, sy: number, size: number, icon: string, text: string, frame: FrameState): void {
     if (sx < -size || sy < -size || sx > frame.viewport.width + size || sy > frame.viewport.height + size) {
       return;
@@ -91,7 +109,7 @@ abstract class IntervalLayer implements MapLayer {
     }
     const words = sprite || icon === "" ? text : `${icon.slice(icon.indexOf("/") + 1)} ${text}`.trim();
     if (words !== "") {
-      label(ctx, words, sx + size / 2 + 2, sy);
+      label(ctx, words, sx + size / 2 + 2, sy, Math.min(32, Math.max(12, Math.round(size / 4))));
     }
   }
 }
@@ -103,9 +121,10 @@ export class TagsLayer extends IntervalLayer {
   protected readonly minScale = TAG_SCALE;
 
   protected drawItems(ctx: CanvasRenderingContext2D, frame: FrameState, items: Interval[]): void {
+    const size = tagIconSize(frame.camera.scale);
     for (const iv of items) {
       const [sx, sy] = screen(frame, iv.x, iv.y);
-      this.mark(ctx, sx, sy, 16, iv.icon ?? "", iv.text ?? "", frame);
+      this.mark(ctx, sx, sy, size, iv.icon ?? "", iv.text ?? "", frame);
     }
   }
 }
@@ -120,7 +139,7 @@ export class RecipesLayer extends IntervalLayer {
     if (!this.atlas) {
       return; // the icon, not the name, as illisis draws recipes
     }
-    const size = Math.min(32, 3 * frame.camera.scale);
+    const size = recipeIconSize(frame.camera.scale);
     for (const iv of items) {
       const icon = iv.recipe ? recipeIcon(this.atlas.sprites, iv.recipe) : undefined;
       if (icon) {
