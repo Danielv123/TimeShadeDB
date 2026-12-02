@@ -307,6 +307,19 @@ func TestJourneysSourceSampleAfterAdoptTime(t *testing.T) {
 		t.Fatalf("first sample before the adopt: times %v", ts)
 	}
 
+	// The destination's own gone while its samples are moved stays after them, the last row.
+	js = NewJourneys(0)
+	out = js.Move("a", []core.MoverSample{at(1000, 9_000_000, -100), at(3240, 9_000_134, -5)}, nil)
+	js.Adopt("b", meta.ID, 3000)
+	out = js.Move("b", []core.MoverSample{at(3020, 5_000_000, -8), {Surface: sfc, Meta: core.MoverMeta{ID: meta.ID}, T: 3241, Tick: 5_000_014, Flags: core.FlagGone}}, out)
+	ts = ts[:0]
+	for _, s := range out {
+		ts = append(ts, s.T)
+	}
+	if g := out[len(out)-1]; !slices.Equal(ts, []core.TimeMs{1000, 3240, 3242, 3243}) || g.Flags&core.FlagGone == 0 || g.Flags&core.FlagNoTick == 0 {
+		t.Fatalf("destination's gone: times %v, gone %+v", ts, g)
+	}
+
 	// An overlap past adoptSlack is left as it is.
 	js = NewJourneys(0)
 	out = js.Move("a", []core.MoverSample{at(1000, 9_000_000, -100), at(4500, 9_000_210, -5)}, nil)

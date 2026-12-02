@@ -49,7 +49,8 @@ import (
 //     that row), and the adopting source's samples up to adoptSlack before that are
 //     moved just after the gone (Stats.AfterAdopt): after an adopt, no ordinary row of
 //     the previous owner lies after the next owner's first row. A larger overlap is
-//     left as it is.
+//     left as it is. A gone of the next owner that would come before its moved samples
+//     (here and with AfterGone) is moved just after them.
 //     A gone from the owner clears the owner, so the next source to sample the journey
 //     owns it: a train crossing between gridworld instances keeps its id, and the gone
 //     followed by a sample within core.HandoffWindow becomes a handoff in the store.
@@ -285,6 +286,17 @@ func goneOf(j *journey, t core.TimeMs, tick int64, flags core.MoverFlags) core.M
 	return core.MoverSample{Surface: j.sfc, Meta: j.meta, T: t, Tick: tick, Flags: core.FlagGone | flags&core.FlagNoTick}
 }
 
+// ownerGone returns the gone of j's owner src at t. While src's samples are being moved
+// after another source's rows (afterBy), a gone that would come before them is moved just
+// after them too, so it stays the journey's last row; its tick then no longer matches.
+func (js *Journeys) ownerGone(j *journey, src string, t core.TimeMs, tick int64, flags core.MoverFlags) core.MoverSample {
+	g := goneOf(j, t, tick, flags)
+	if j.afterBy != "" && j.afterBy != src && g.T <= j.afterT {
+		g.T, g.Tick, g.Flags = j.afterT+1, 0, g.Flags|core.FlagNoTick
+	}
+	return g
+}
+
 // Move filters and completes one move message's samples from src (in message order) and
 // appends the samples to store to out, which it returns.
 func (js *Journeys) Move(src string, samples []core.MoverSample, out []core.MoverSample) []core.MoverSample {
@@ -314,12 +326,13 @@ func (js *Journeys) Move(src string, samples []core.MoverSample, out []core.Move
 				continue
 			}
 			js.change(j)
-			out = append(out, goneOf(j, s.T, s.Tick, s.Flags))
+			g := js.ownerGone(j, src, s.T, s.Tick, s.Flags)
+			out = append(out, g)
 			// The owner's gone clears the owner; meta and surface are kept so a resumed
 			// journey carries forward its train details.
-			j.owner, j.goneBy, j.goneT, j.prev, j.anyPrev = "", src, s.T, "", false
-			j.afterBy, j.afterT, j.afterSlack, j.afterAdopt = src, s.T, goneSlack, false
-			j.lastT = s.T
+			j.owner, j.goneBy, j.goneT, j.prev, j.anyPrev = "", src, g.T, "", false
+			j.afterBy, j.afterT, j.afterSlack, j.afterAdopt = src, g.T, goneSlack, false
+			j.lastT = g.T
 			continue
 		}
 		if j != nil && j.owner == "" && j.goneBy == src && s.T < j.goneT+core.HandoffWindow {
@@ -332,7 +345,7 @@ func (js *Journeys) Move(src string, samples []core.MoverSample, out []core.Move
 		js.change(j)
 		if j.known && j.sfc != s.Surface {
 			if j.owner != "" { // still live on the old surface
-				out = append(out, goneOf(j, s.T, s.Tick, s.Flags))
+				out = append(out, js.ownerGone(j, src, s.T, s.Tick, s.Flags))
 			}
 			js.stats.SurfaceChanges++
 		}
