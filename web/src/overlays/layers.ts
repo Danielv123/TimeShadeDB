@@ -16,8 +16,9 @@ import { recipeIcon } from "./icons";
 /** Tags show from this zoom (CSS px per tile) in; recipes once a 3-tile machine is 8 px. */
 export const TAG_SCALE = 0.5;
 export const RECIPE_SCALE = 8 / 3;
-/** Tag icons (chart tags, display panels) are at least this many CSS px, and grow with the zoom up to RECIPE_ICON. */
-export const TAG_ICON = 24;
+/** Tag icons (chart tags, display panels) are TAG_ICON_SCALE times a recipe icon, at least TAG_ICON_SCALE x 24 CSS px. */
+export const TAG_ICON_SCALE = 4;
+export const TAG_ICON = TAG_ICON_SCALE * 24;
 /** Recipe icons are a 3-tile machine wide, at most this many CSS px. */
 export const RECIPE_ICON = 32;
 /** Rails (debug layer) show from this zoom in. */
@@ -35,11 +36,11 @@ export function recipeIconSize(scale: number): number {
 }
 
 /**
- * A tag icon's size at zoom `scale`: as large as a recipe icon, so a display panel next to
- * machines does not look small beside them, but never under TAG_ICON.
+ * A tag icon's size at zoom `scale`: TAG_ICON_SCALE times a recipe icon (or 24 px when that
+ * is smaller), so a chart tag or display panel stands out next to machines.
  */
 export function tagIconSize(scale: number): number {
-  return Math.max(TAG_ICON, recipeIconSize(scale));
+  return TAG_ICON_SCALE * Math.max(24, recipeIconSize(scale));
 }
 
 function label(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, px = 12): void {
@@ -97,7 +98,7 @@ abstract class IntervalLayer implements MapLayer {
 
   protected abstract drawItems(ctx: CanvasRenderingContext2D, frame: FrameState, items: Interval[]): void;
 
-  /** An icon `size` px square at (sx, sy), or its name as text without a sprite; then `text`, half the icon's size. */
+  /** An icon `size` px square at (sx, sy), or its name as text without a sprite; then `text`, a quarter of the icon's size (12 to 32 px). */
   protected mark(ctx: CanvasRenderingContext2D, sx: number, sy: number, size: number, icon: string, text: string, frame: FrameState): void {
     if (sx < -size || sy < -size || sx > frame.viewport.width + size || sy > frame.viewport.height + size) {
       return;
@@ -108,7 +109,7 @@ abstract class IntervalLayer implements MapLayer {
     }
     const words = sprite || icon === "" ? text : `${icon.slice(icon.indexOf("/") + 1)} ${text}`.trim();
     if (words !== "") {
-      label(ctx, words, sx + size / 2 + 2, sy, Math.max(12, Math.round(size / 2)));
+      label(ctx, words, sx + size / 2 + 2, sy, Math.min(32, Math.max(12, Math.round(size / 4))));
     }
   }
 }
