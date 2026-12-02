@@ -699,3 +699,146 @@ test("rail runs: a stop sample listing the pieces under a long train places it f
     assert.ok(Math.hypot(cars[i].x - c[0], cars[i].y - c[1]) < 0.05, `carriage ${i}: ${cars[i].x}, ${cars[i].y} against ${c[0]}, ${c[1]}`);
   }
 });
+
+/** The largest distance of a train's drawn carriages from where `ref` has them with the leading joint at u (pitch 7). */
+function bodyError(tr: InstanceType<typeof T.Track>, t: number, ref: { carriage(u: number, out: number[]): void }, u: number): { rail: boolean; worst: number } {
+  const head = T.headAt(tr, t, Infinity, T.newHead());
+  const m = tr.s[head.k].meta;
+  const cars: { x: number; y: number }[] = [];
+  if (head.rail) {
+    T.placeRailCarriages(head, m.o ?? "", T.railGaps(tr, head.k, []), cars as never);
+  } else {
+    // as view.ts buildBody() draws a train without a rail path
+    const gaps = T.pitches(tr, head.k, []);
+    const poly = new H.Polyline();
+    T.bodyPath(tr, head, t, 4 + gaps.reduce((a, b) => a + b, 0), poly);
+    T.placeCarriages(poly, head, m.o ?? "", gaps, cars as never);
+  }
+  const c = [0, 0, 0, 0];
+  let worst = 0;
+  cars.forEach((car, i) => {
+    ref.carriage(u - 7 * i, c);
+    worst = Math.max(worst, Math.hypot(car.x - c[0], car.y - c[1]));
+  });
+  return { rail: head.rail !== null, worst };
+}
+
+// Reproduces trains parked off their rails after a Universal Edges crossing (seen on a gridworld's stored rows: the
+// rows of a crossing are [source ..., gone, destination's first sample (ru), one more sample of the SOURCE a few ms
+// later, destination ...]). The source's sample carries its own instance's tick. When that tick is the higher one,
+// railRuns() places it, takes it as the reference for the next sample's range, and every later sample of the run then
+// has a negative tick difference to it: no rail distance for any of them until the next run start, which a stop or a
+// start is not. The train is drawn by the fallback (a spline through its samples), also where it parks.
+test("rail runs: a sample of the source instance after a crossing's first destination sample does not unplace the run", async () => {
+  const { turns, ref, at, P } = await squareLoop();
+  const m = { ...meta, id: "cross", n: 5, o: "LCCCC" };
+  const tr = new T.Track("cross", m);
+  const exit = (q: number): number => {
+    const last = turns[q][3];
+    const e = P.pieceEnds(last.kind, last.dir);
+    return Math.max(ref.project(last.x + e[0], last.y + e[1], 0, 250), ref.project(last.x + e[3], last.y + e[4], 0, 250));
+  };
+  const SRC = 9_000_000; // the source instance's tick where the leading joint is at u = 0 (1 tile a tick)
+  const DST = 5_000_000; // the destination's: each instance counts from its own start
+  const ms = (u: number): number => 100_000 + (u * 1000) / 60;
+  const add = (u: number, tick: number, flags: number, v: number, rp: unknown = null, ru = false, car = false, dt = 0) => {
+    const [x, y, o] = at(u);
+    const cars = car ? [0, 1, 2, 3, 4].map((i) => ({ x: x - 7 * i, y, o })) : null;
+    tr.insert(T.makeSample(m, ms(u) + dt, x, y, o, flags, cars, tick, v, rp as never, ru));
+  };
+  // on the source, towards the edge at u = -10
+  add(-100, SRC - 100, T.F_RAIL, 1, null, true, true);
+  add(-40, SRC - 40, T.F_RAIL, 1);
+  tr.insert(T.makeSample(m, ms(-9), 0, 0, NaN, T.F_GONE | T.F_HANDOFF | T.F_NO_TICK | T.F_NO_HEADING));
+  // the destination's first sample, then one of the source 3 tiles on, 50 ms later by the map clock
+  add(-8, DST - 8, T.F_RAIL, 1, null, true, true);
+  add(-5, SRC - 5, T.F_RAIL, 1);
+  // on the destination: round the first turn, and a stop 20 tiles past the second
+  add(exit(0) + 10, DST + exit(0) + 10, T.F_RAIL, 1, turns[0]);
+  const us = exit(1) + 20;
+  add(us - 6, DST + us - 6, T.F_RAIL, 0.3, turns[1]);
+  add(us, DST + us + 30, T.F_RAIL | T.F_STOP, 0, null, false, false, 500);
+  const rr = T.railRuns(tr);
+  const k = tr.s.length - 1;
+  const body = bodyError(tr, tr.s[k].t + 5000, ref, us);
+  assert.ok(body.rail && body.worst < 0.05, `the parked train stands on its rails (rail path ${body.rail}, a carriage ${body.worst.toFixed(2)} tiles off)`);
+  assert.ok(Number.isFinite(rr.u[k - 2]) && Number.isFinite(rr.u[k]),
+    `the destination's samples lie on their run (rail distances ${Array.from(rr.u).map((u) => u.toFixed(1)).join(", ")})`);
+});
+
+// Reproduces a train drawn off its rails on a loop it goes round more than once within the kept history. A stopped
+// train is not sampled, so its start sample comes long after its stop sample. railRuns() expects that sample at the
+// mean of the two speeds times the ticks between: hundreds of tiles on for a train that stood a minute and then moved
+// 2 tiles. Once the chain holds the next pass of the same rails (the train came round), that pass is nearer to the
+// expected distance than the true one and the start sample moves a lap ahead, with every sample after it. Samples a lap
+// ahead of the newest piece have no place on the chain: the train is drawn by the fallback until the start sample is
+// trimmed, and a train that parks first stays that way.
+test("rail runs: a start sample long after its stop stays on the pass the train stopped on", async () => {
+  const { turns, ref, lap, at, P } = await squareLoop();
+  const m = { ...meta, id: "lap", n: 5, o: "LCCCC" };
+  const tr = new T.Track("lap", m);
+  const exit = (lapNo: number, q: number): number => {
+    const last = turns[q][3];
+    const e = P.pieceEnds(last.kind, last.dir);
+    return Math.max(ref.project(last.x + e[0], last.y + e[1], lapNo * lap, lapNo * lap + lap), ref.project(last.x + e[3], last.y + e[4], lapNo * lap, lapNo * lap + lap));
+  };
+  let tick = 1000;
+  let last = 0;
+  const add = (u: number, ticks: number, flags: number, v: number, rp: unknown = null, ru = false) => {
+    tick += ticks;
+    const [x, y, o] = at(u);
+    tr.insert(T.makeSample(m, (tick * 1000) / 60, x, y, o, flags, null, tick, v, rp as never, ru));
+    last = u;
+  };
+  add(-30, 0, T.F_RAIL, 1, null, true);
+  add(exit(0, 0) + 10, 60, T.F_RAIL, 1, turns[0]);
+  // a stop 35 tiles past the second turn, 100 s standing, and the start sample 2 tiles on
+  const us = exit(0, 1) + 35;
+  add(us, 60, T.F_RAIL | T.F_STOP, 0, turns[1]);
+  add(us + 2, 6000, T.F_RAIL, 0.2);
+  const start = tr.s.length - 1;
+  assert.ok(Math.abs(T.railRuns(tr).u[start] - (us + 2)) < 0.05, "placed right while the chain holds one pass");
+  // round the loop to a stop 25 tiles short of where it stood before (a train waiting behind another at a station)
+  add(exit(0, 2) + 10, 60, T.F_RAIL, 1, turns[2]);
+  add(exit(0, 3) + 10, 60, T.F_RAIL, 1, turns[3]);
+  add(exit(1, 0) + 10, 60, T.F_RAIL, 1, turns[0]);
+  add(exit(1, 1) + 4, 60, T.F_RAIL, 0.5, turns[1]);
+  add(us + lap - 25, 40, T.F_RAIL | T.F_STOP, 0);
+  const rr = T.railRuns(tr);
+  const k = tr.s.length - 1;
+  const body = bodyError(tr, tr.s[k].t + 5000, ref, last);
+  assert.ok(body.rail && body.worst < 0.05, `the parked train stands on its rails (rail path ${body.rail}, a carriage ${body.worst.toFixed(2)} tiles off)`);
+  assert.ok(Math.abs(rr.u[start] - (us + 2)) < 0.05, `the start sample stays 2 tiles past its stop (${(rr.u[start] - us).toFixed(1)} tiles past it; a lap is ${lap.toFixed(1)})`);
+  assert.ok(Number.isFinite(rr.u[k]), `the last stop lies on its run (rail distances ${Array.from(rr.u).map((u) => u.toFixed(1)).join(", ")})`);
+});
+
+// Reproduces a parked train drawn bent off its rails for as long as it stands (seen on a static export, whose live.bin
+// holds 60 s of rows but is published every 64 s or so: the rows of about 4 s in every cycle never reach the viewer, and
+// neither do the rail pieces they list). Here the rows of two turns are lost and the train then stops on a straight, wholly
+// past them, so its stop sample lists no piece. Nothing ends the run: the sample stays on the old chain, which runs
+// straight on where the train turned, gets no rail distance, and the train is drawn by the fallback, its body along a
+// spline back to the last sample before the lost rows. A parked train is not sampled again, so it stays like that until
+// it starts. (A stop sample lists every piece under its train: alone it would place the train exactly.)
+test("rail runs: a stop sample after lost rows places its train from its own pieces", async () => {
+  const { turns, ref, at, P } = await squareLoop();
+  const m = { ...meta, id: "hole", n: 5, o: "LCCCC" };
+  const tr = new T.Track("hole", m);
+  const last = turns[1][3];
+  const e = P.pieceEnds(last.kind, last.dir);
+  const exit = Math.max(ref.project(last.x + e[0], last.y + e[1], 0, 250), ref.project(last.x + e[3], last.y + e[4], 0, 250));
+  const add = (u: number, tick: number, flags: number, v: number, rp: unknown = null, ru = false) => {
+    const [x, y, o] = at(u);
+    tr.insert(T.makeSample(m, (tick * 1000) / 60, x, y, o, flags, null, tick, v, rp as never, ru));
+  };
+  // towards the first turn at 1 tile a tick
+  add(-60, 1000, T.F_RAIL, 1, null, true);
+  add(-10, 1050, T.F_RAIL, 1);
+  // lost: the rows of the next 4 s, among them those listing the eight pieces of the two turns (turns[0], turns[1])
+  // the stop 38 tiles past the second turn: a 5-carriage train reaches back 32, so no piece lies under it
+  const us = exit + 38;
+  add(us, 1050 + 280, T.F_RAIL | T.F_STOP, 0);
+  const rr = T.railRuns(tr);
+  const body = bodyError(tr, tr.s[2].t + 60_000, ref, us);
+  assert.ok(body.rail && body.worst < 0.05,
+    `the parked train stands on its rails (rail path ${body.rail}, a carriage ${body.worst.toFixed(1)} tiles off; rail distances ${Array.from(rr.u).map((u) => u.toFixed(1)).join(", ")})`);
+});

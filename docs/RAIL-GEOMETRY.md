@@ -336,17 +336,30 @@ at u and u - 4, and its orientation along their chord.
 Each sample of the run lies on the chain at the rail distance of its leading joint, its
 centre plus 2 tiles along `h` (half the joint chord: 1.9992 on a radius-13 curve), projected
 onto the chain. Samples are projected in order, each no further than 1.5 times its faster
-end speed over the ticks since the previous one plus 4 tiles ahead of it, and of points
+end speed over the ticks since the previous placed one plus 4 tiles ahead of it, and of points
 within 0.1 tile of the nearest the one nearest the rail distance the speeds predict (their
-mean over the ticks). A train that comes back past a place (a loop, a balloon, a straight
-used both ways) must not be put on another pass: the run's first sample lies no earlier than
-the start of the last piece it lists and no further than a train length past it (with `ru`;
-a heartbeat's run without), and at u <= 0 when it lists none (it is the anchor, before the
-first piece appended later). A sample whose leading joint lies more than 0.35
-tiles from the chain has no rail distance, and the segments touching it are drawn without
-the rail path. A piece that a sample lists but the chain already holds, and that does not
-continue the chain, is a resend (after a resync, or the pieces under a stopped train) and is
-skipped.
+mean over the ticks). After a stop (the previous placed sample stands) it is the nearest
+point ahead of the stop instead: a parked train is not sampled, so the ticks it stood are no
+travel, and its start is read within 30 ticks of moving, a few tiles on. Taken as travel, a
+minute's stand put the start sample on the next lap of a loop the chain already held, and
+every sample after it off the chain. The ticks between two samples are their tick difference
+only when both ticks are of one game at a plausible rate (as in 8.3's timing); otherwise the
+time between them at the rate around them. A crossing's source can send a sample after the
+destination's first, with its own instance's tick, and a sample placed with it left every
+later one of the run a negative tick difference behind. A train that comes back past a place
+(a loop, a balloon, a straight used both ways) must not be put on another pass: the run's
+first sample lies no earlier than the start of the last piece it lists and no further than a
+train length past it (with `ru`; a heartbeat's run without), and at u <= 0 when it lists
+none (it is the anchor, before the first piece appended later). A sample whose leading joint
+lies more than 0.35 tiles from the chain has no rail distance, and the segments touching it
+are drawn without the rail path. A stop sample, or the start after one, without a rail
+distance on the run (rows lost before it, as between the live payloads of a static export,
+or any other gap) begins a new run from its own pieces instead, which lie under its whole
+train (8.1): a parked train is not sampled again, and would stand off its rails until it
+moved. Rows that carry a body (FORMAT.md 7.4) do not, as nothing in the row tells them
+apart, and a moving sample's own pieces would lay its body along a straight. A piece that a
+sample lists but the chain already holds, and that does not continue the chain, is a resend
+(after a resync, or the pieces under a stopped train) and is skipped.
 
 The viewer takes every carriage's joint distance as 4 and the distance between neighbouring
 carriages' facing joints as 3 (section 3: vanilla rolling stock), and a sample's leading
