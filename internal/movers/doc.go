@@ -124,6 +124,9 @@
 //
 // Journeys (journeys.go) applies the owner rule, adoption, resync, gone meta and
 // surface changes to decoded move messages; Anchors (anchor.go) maps game ticks to the
-// map clock per source (PROTOCOL.md 4). Both are bounded and meant for the ingest
+// map clock per source (PROTOCOL.md 4). Rows it emitted cannot be taken back once
+// stored, so the rules keep a journey's rows in order by what they emit next: at a
+// handoff the previous owner's ordinary rows lie before the next owner's first row, its
+// gone between them (within goneSlack and adoptSlack of clock difference; see Journeys). Both are bounded and meant for the ingest
 // decoder (internal/ingest), which owns envelope decoding.
 package movers

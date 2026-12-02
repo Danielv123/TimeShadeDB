@@ -39,6 +39,17 @@ import (
 //     can come a few ms before the gone of the last one. Those up to goneSlack before
 //     it are moved just after it, so the gone stays between the two sources' rows
 //     (Stats.AfterGone).
+//     For the same reason the previous owner's last samples, sent before the adopt (a
+//     Universal Edges capture reads the train after the destination adopted it), can
+//     carry a time after the adopt and after the adopting source's first samples. They
+//     are stored already, and the viewer projects a train's rows onto its rail path
+//     from the tick of the row before, so a row of the previous owner between the next
+//     owner's rows would leave every later one off its rails. The cut is therefore
+//     never before the previous owner's last row + 2 (its late gone goes just after
+//     that row), and the adopting source's samples up to adoptSlack before that are
+//     moved just after the gone (Stats.AfterAdopt): after an adopt, no ordinary row of
+//     the previous owner lies after the next owner's first row. A larger overlap is
+//     left as it is.
 //     A gone from the owner clears the owner, so the next source to sample the journey
 //     owns it: a train crossing between gridworld instances keeps its id, and the gone
 //     followed by a sample within core.HandoffWindow becomes a handoff in the store.
@@ -182,6 +193,9 @@ type JourneyStats struct {
 	// AfterGone are samples of a journey's next owner from just before the last
 	// owner's gone, moved to just after it.
 	AfterGone int64
+	// AfterAdopt are samples of a journey's adopting source from before the previous
+	// owner's last stored row, moved to just after it (and its gone).
+	AfterAdopt int64
 	// ResyncForgotten are journeys the store had live that Journeys did not know (a
 	// server restart), ended by a resync of the source whose region holds them.
 	ResyncForgotten int64
@@ -209,17 +223,27 @@ type journey struct {
 	prevSfc   core.SurfaceKey
 	prevMeta  core.MoverMeta
 	cut       core.TimeMs
-	// afterBy sent the gone that ended the last ownership at afterT: another source's
-	// samples up to goneSlack before afterT are moved after it. Cleared by the first
-	// sample kept at its own time and when an adopt takes the journey from an owner.
-	afterBy string
-	afterT  core.TimeMs
+	// afterBy sent the gone that ended the last ownership at afterT, or is the owner an
+	// adopt took the journey from, whose last row lies at afterT-1: another source's
+	// samples up to afterSlack before afterT are moved after it. Cleared by the first
+	// sample kept at its own time and when an adopt takes the journey from an unknown
+	// owner.
+	afterBy    string
+	afterT     core.TimeMs
+	afterSlack core.TimeMs
+	afterAdopt bool // afterBy was set by an adopt (counted as Stats.AfterAdopt)
 }
 
 // goneSlack is how far a next owner's sample may come before the last owner's gone and
 // still be moved after it. Instance clocks differ by tens of ms at a crossing; a larger
 // overlap is left as it is.
 const goneSlack core.TimeMs = 250
+
+// adoptSlack is how far an adopting source's sample may come before the previous owner's
+// last stored row and still be moved after it. Each anchor is off by up to about 150 ms
+// (TestAnchorSlowServer), so two instances' clocks differ by a few hundred ms at worst;
+// the source's capture read also comes a little after the adopt.
+const adoptSlack core.TimeMs = core.Second
 
 // NewJourneys returns a tracker of at most max journeys (default 100,000 when max <= 0).
 func NewJourneys(max int) *Journeys {
@@ -294,7 +318,7 @@ func (js *Journeys) Move(src string, samples []core.MoverSample, out []core.Move
 			// The owner's gone clears the owner; meta and surface are kept so a resumed
 			// journey carries forward its train details.
 			j.owner, j.goneBy, j.goneT, j.prev, j.anyPrev = "", src, s.T, "", false
-			j.afterBy, j.afterT = src, s.T
+			j.afterBy, j.afterT, j.afterSlack, j.afterAdopt = src, s.T, goneSlack, false
 			j.lastT = s.T
 			continue
 		}
@@ -324,10 +348,14 @@ func (js *Journeys) Move(src string, samples []core.MoverSample, out []core.Move
 			}
 		}
 		if j.afterBy != "" {
-			if j.afterBy != src && s.T <= j.afterT && j.afterT-s.T <= goneSlack {
+			if j.afterBy != src && s.T <= j.afterT && j.afterT-s.T <= j.afterSlack {
 				s.T = j.afterT + 1
 				j.afterT = s.T // a second such sample goes after this one
-				js.stats.AfterGone++
+				if j.afterAdopt {
+					js.stats.AfterAdopt++
+				} else {
+					js.stats.AfterGone++
+				}
 			} else {
 				j.afterBy = ""
 			}
@@ -413,6 +441,8 @@ func (js *Journeys) late(j *journey, src string, s core.MoverSample, out []core.
 // time, and returns the previous owner ("" when none). The previous owner's samples
 // from before t and its gone are still taken when they arrive later (Move); when
 // Journeys did not know the journey, those of the first other source that sends any.
+// When the previous owner's last row already lies at or after t, the cut moves just
+// past it and src's samples up to adoptSlack before it are moved after it.
 func (js *Journeys) Adopt(src, id string, t core.TimeMs) string {
 	j := js.get(id)
 	if j == nil {
@@ -423,8 +453,11 @@ func (js *Journeys) Adopt(src, id string, t core.TimeMs) string {
 	switch {
 	case prev == src:
 	case prev != "" && j.known:
-		j.prev, j.anyPrev, j.prevKnown, j.prevSfc, j.prevMeta, j.cut = prev, false, true, j.sfc, j.meta, t
-		j.afterBy = ""
+		// prev's rows up to j.lastT are stored already (or on their way in this batch)
+		// and cannot be taken back: its late gone goes just after the last one, and src's
+		// samples from before that just after the gone.
+		j.prev, j.anyPrev, j.prevKnown, j.prevSfc, j.prevMeta, j.cut = prev, false, true, j.sfc, j.meta, max(t, j.lastT+2)
+		j.afterBy, j.afterT, j.afterSlack, j.afterAdopt = prev, j.lastT+1, adoptSlack, true
 	case prev == "" && j.goneBy == "" && !j.known:
 		// unknown: forgotten by the bound, or the server restarted since its last sample
 		j.prev, j.anyPrev, j.prevKnown, j.cut = "", true, false, t
