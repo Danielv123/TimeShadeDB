@@ -239,6 +239,97 @@ func TestJourneysAfterGone(t *testing.T) {
 	}
 }
 
+// TestJourneysSourceSampleAfterAdoptTime reproduces the row order behind trains drawn off
+// their rails after a Universal Edges crossing (seen in a gridworld's stored rows): each
+// instance's clock is anchored on its own, so the source's last sample can carry a time a
+// few hundred ms after the destination's adopt and first sample although it was sent
+// before them. Arriving before the adopt it is its owner's sample and is kept at its own
+// time; had it arrived after the adopt it would have been dropped (TestJourneysLateAfterAdopt).
+// Without the fix the journey's rows read: source ..., destination's first row, a row of
+// the source with the source's tick, destination ... The destination's first samples are
+// now moved just after the source's last row, and the source's late gone between them.
+func TestJourneysSourceSampleAfterAdoptTime(t *testing.T) {
+	sfc := core.SurfaceKey{Map: "gw", Surface: "nauvis"}
+	meta := core.MoverMeta{ID: "7.1.2", Kind: core.KindTrain, Force: "player", Name: "locomotive", Carriages: 5, Kinds: "LCCCC"}
+	at := func(t core.TimeMs, tick int64, x float64) core.MoverSample {
+		return core.MoverSample{Surface: sfc, Meta: meta, T: t, Tick: tick, X: x, Flags: core.FlagRail, Speed: 1}
+	}
+	js := NewJourneys(0)
+	// the source's rows up to its read at the capture, 240 ms after the adopt by its clock
+	out := js.Move("a", []core.MoverSample{at(1000, 9_000_000, -100), at(3240, 9_000_134, -5)}, nil)
+	// the destination's adopt and first rows
+	js.Adopt("b", meta.ID, 3000)
+	out = js.Move("b", []core.MoverSample{at(3020, 5_000_000, -8), at(4000, 5_000_059, 50)}, out)
+	// the source's gone
+	out = js.Move("a", []core.MoverSample{{Surface: sfc, Meta: core.MoverMeta{ID: meta.ID}, T: 3300, Tick: 9_000_138, Flags: core.FlagGone}}, out)
+	slices.SortStableFunc(out, func(x, y core.MoverSample) int { return int(x.T - y.T) })
+	var rows []string
+	first := core.TimeMs(-1) // the destination's first row
+	bad := false
+	for _, s := range out {
+		who := "b"
+		if s.Tick >= 9_000_000 || s.Flags&core.FlagGone != 0 {
+			who = "a"
+		}
+		if who == "b" && first < 0 {
+			first = s.T
+		}
+		if who == "a" && s.Flags&core.FlagGone == 0 && first >= 0 {
+			bad = true
+		}
+		rows = append(rows, fmt.Sprintf("%s@%d", who, s.T))
+	}
+	if bad {
+		t.Fatalf("a row of the source lies after the destination's first row: %v", rows)
+	}
+	if want := []string{"a@1000", "a@3240", "a@3241", "b@3242", "b@4000"}; !slices.Equal(rows, want) {
+		t.Fatalf("rows %v, want %v", rows, want)
+	}
+	if g := out[2]; g.Flags&core.FlagGone == 0 || g.Flags&core.FlagNoTick == 0 || g.Meta != meta {
+		t.Fatalf("gone = %+v", g)
+	}
+	if st := js.Stats(); st.AfterAdopt != 1 || st.LateKept != 1 || st.AfterGone != 0 || js.Owner(meta.ID) != "b" {
+		t.Fatalf("stats %+v, owner %q", st, js.Owner(meta.ID))
+	}
+
+	// The destination's first sample comes before the adopt, and the source's last row
+	// between the two: the same.
+	js = NewJourneys(0)
+	out = js.Move("a", []core.MoverSample{at(1000, 9_000_000, -100), at(2950, 9_000_117, -5)}, nil)
+	js.Adopt("b", meta.ID, 3000)
+	out = js.Move("b", []core.MoverSample{at(2900, 5_000_000, -8), at(3900, 5_000_060, 50)}, out)
+	out = js.Move("a", []core.MoverSample{{Surface: sfc, Meta: core.MoverMeta{ID: meta.ID}, T: 2990, Tick: 9_000_119, Flags: core.FlagGone}}, out)
+	var ts []core.TimeMs
+	for _, s := range out {
+		ts = append(ts, s.T)
+	}
+	if !slices.Equal(ts, []core.TimeMs{1000, 2950, 2952, 3900, 2951}) {
+		t.Fatalf("first sample before the adopt: times %v", ts)
+	}
+
+	// The destination's own gone while its samples are moved stays after them, the last row.
+	js = NewJourneys(0)
+	out = js.Move("a", []core.MoverSample{at(1000, 9_000_000, -100), at(3240, 9_000_134, -5)}, nil)
+	js.Adopt("b", meta.ID, 3000)
+	out = js.Move("b", []core.MoverSample{at(3020, 5_000_000, -8), {Surface: sfc, Meta: core.MoverMeta{ID: meta.ID}, T: 3241, Tick: 5_000_014, Flags: core.FlagGone}}, out)
+	ts = ts[:0]
+	for _, s := range out {
+		ts = append(ts, s.T)
+	}
+	if g := out[len(out)-1]; !slices.Equal(ts, []core.TimeMs{1000, 3240, 3242, 3243}) || g.Flags&core.FlagGone == 0 || g.Flags&core.FlagNoTick == 0 {
+		t.Fatalf("destination's gone: times %v, gone %+v", ts, g)
+	}
+
+	// An overlap past adoptSlack is left as it is.
+	js = NewJourneys(0)
+	out = js.Move("a", []core.MoverSample{at(1000, 9_000_000, -100), at(4500, 9_000_210, -5)}, nil)
+	js.Adopt("b", meta.ID, 3000)
+	out = js.Move("b", []core.MoverSample{at(3020, 5_000_000, -8)}, out)
+	if got := out[len(out)-1].T; got != 3020 || js.Stats().AfterAdopt != 0 {
+		t.Fatalf("large overlap: moved to %d, stats %+v", got, js.Stats())
+	}
+}
+
 func TestJourneysResyncAndStopped(t *testing.T) {
 	js := NewJourneys(0)
 	sfc := core.SurfaceKey{Map: "m", Surface: "s"}
