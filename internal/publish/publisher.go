@@ -258,19 +258,35 @@ func (p *Publisher) run(ctx context.Context, items []Item, st *Stats) error {
 		st.Retries += int(counters.retries.Load())
 		st.Bytes += counters.bytes.Load()
 	}()
-	for phase := 0; phase < numPhases; phase++ {
-		if phase == phaseIndexes && counters.rejected.Load()+counters.failed.Load()+counters.missing.Load() > 0 {
-			// A data object of this round is not stored (refused, unreadable, or gone
-			// from the source since planning): storing a final index now would name it
-			// for good and keep the next rounds from planning it again.
-			p.opt.Logf("publish: final timelines and day indexes deferred to the next round (objects were refused, unreadable or missing)")
-			continue
+	// held collects heldBack of the objects not stored (refused, unreadable, or gone from
+	// the source since planning): storing a final index that names one would name it for
+	// good and keep the next rounds from planning it again, so those indexes wait.
+	var (
+		heldMu sync.Mutex
+		held   = map[string]bool{}
+	)
+	hold := func(key string) {
+		if h := heldBack(key); h != "" {
+			heldMu.Lock()
+			held[h] = true
+			heldMu.Unlock()
 		}
+	}
+	for phase := 0; phase < numPhases; phase++ {
 		var batch []*Item
+		deferred := 0
 		for i := range items {
-			if items[i].Phase == phase {
-				batch = append(batch, &items[i])
+			if items[i].Phase != phase {
+				continue
 			}
+			if phase == phaseIndexes && holds(held, items[i].Key) {
+				deferred++
+				continue
+			}
+			batch = append(batch, &items[i])
+		}
+		if deferred > 0 {
+			p.opt.Logf("publish: %d final timelines and day indexes deferred to the next round (objects they name were refused, unreadable or missing)", deferred)
 		}
 		if len(batch) == 0 {
 			continue
@@ -313,14 +329,17 @@ func (p *Publisher) run(ctx context.Context, items []Item, st *Stats) error {
 						counters.unchanged.Add(1)
 					case resMissing:
 						counters.missing.Add(1)
+						hold(it.Key)
 						p.opt.Logf("publish: %s: missing at the source, skipped", it.Key)
 					case resEmpty:
 						counters.empty.Add(1)
 					case resRejected:
 						counters.rejected.Add(1)
+						hold(it.Key)
 						p.opt.Logf("publish: %v (skipped)", err)
 					case resFailed:
 						counters.failed.Add(1)
+						hold(it.Key)
 						p.opt.Logf("publish: %s: %v (skipped)", it.Key, err)
 					case resFatal:
 						fail(err)

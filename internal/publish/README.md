@@ -124,10 +124,12 @@ A round:
    index the state records as stored is not read again (it was stored after everything it
    names, below), so later rounds only read the open days;
 3. writes the queue, then stores in phases, each one only after the previous one is complete:
-   immutable data; final timelines and day indexes (skipped for this round if an object of the
-   round was refused or unreadable, so they are planned again); mutable data; the catalog;
-   `index.html`. A viewer therefore never finds a catalog, timeline or day index naming an
-   object that is not stored yet.
+   immutable data; final timelines and day indexes (an index is skipped for this round when an
+   object it names was refused, unreadable or missing, so it is planned again: a tile holds
+   back the timelines of its level, a mover window or keyframe the day index of its UTC day,
+   and the other indexes are stored); mutable data; the catalog; `index.html`. A viewer
+   therefore never finds a catalog, timeline or day index naming an object that is not
+   stored yet.
 
 An immutable object the state records is neither read nor stored again. A mutable object is
 read, and stored only when its hash changed (the catalog and `live.bin` change on every round,
@@ -176,9 +178,10 @@ SigV4 against AWS's published PUT and GET examples; a fake S3 endpoint that veri
 signature; change detection over rounds (unchanged, new version, day becoming final); a queue
 resumed after a failing endpoint and after a cancelled round, and without storing a mutable
 object before a tile version added since; auth and refused objects; final indexes deferred
-while an object is missing; the keyframe policy; the directory target and `publish-serve`; a torn state log; and, in `cmd/timeshadedb`, an imported database exported
-to a directory (every version a timeline names is there), to a fake S3 endpoint, and from a
-running `serve`.
+while an object they name is missing, and only those; the keyframe policy; the directory
+target and `publish-serve`; a torn state log; and, in `cmd/timeshadedb`, an imported database
+exported to a directory (every version a timeline names is there), to a fake S3 endpoint, and
+from a running `serve`.
 
 Browser check (needs a built viewer, Chromium and `playwright-core`):
 

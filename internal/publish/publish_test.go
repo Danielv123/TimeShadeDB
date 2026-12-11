@@ -607,10 +607,13 @@ func TestPublishAuthAndRejected(t *testing.T) {
 	if st.Rejected != 1 {
 		t.Fatalf("stats %v", st)
 	}
-	// The final indexes wait until every object they name is stored.
-	for _, k := range []string{"timeline/m.s.player/0/2026-10-12.json", "movers/m.s/day/2026-10-12.json"} {
-		if _, ok := s3.objects[k]; ok {
-			t.Errorf("%s stored although a tile was refused", k)
+	// The final timeline waits until every tile it names is stored; the others do not.
+	if _, ok := s3.objects["timeline/m.s.player/0/2026-10-12.json"]; ok {
+		t.Error("z0 timeline stored although a tile was refused")
+	}
+	for _, k := range []string{"timeline/m.s.player/-1/2026-10-12.json", "movers/m.s/day/2026-10-12.json"} {
+		if _, ok := s3.objects[k]; !ok {
+			t.Errorf("%s not stored, although it names no refused object", k)
 		}
 	}
 	// Without a lister, every z0 tile's overlays are read and empty ones are not stored.
@@ -627,7 +630,7 @@ func TestPublishAuthAndRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := s3.takePuts()
-	for _, k := range []string{"tile/m.s.player/0/0/0/2.bin", "timeline/m.s.player/0/2026-10-12.json", "movers/m.s/day/2026-10-12.json"} {
+	for _, k := range []string{"tile/m.s.player/0/0/0/2.bin", "timeline/m.s.player/0/2026-10-12.json"} {
 		if !slices.Contains(second, k) {
 			t.Errorf("%s not stored in the next round", k)
 		}
@@ -659,22 +662,69 @@ func TestPublishDefersFinalIndexesForMissingObjects(t *testing.T) {
 	if st.Missing != 1 {
 		t.Fatalf("stats %v", st)
 	}
-	for _, k := range []string{"timeline/m.s.player/0/2026-10-12.json", "movers/m.s/day/2026-10-12.json"} {
-		if _, ok := s3.objects[k]; ok {
-			t.Errorf("%s stored although a tile it names was missing", k)
-		}
+	if _, ok := s3.objects["timeline/m.s.player/0/2026-10-12.json"]; ok {
+		t.Error("z0 timeline stored although a tile it names was missing")
 	}
-	// Once the object can be read, the next round stores it and the final indexes.
+	// Once the object can be read, the next round stores it and the final timeline.
 	db.missing = nil
 	s3.takePuts()
 	if _, err := p.Round(ctx); err != nil {
 		t.Fatal(err)
 	}
 	second := s3.takePuts()
-	for _, k := range []string{"tile/m.s.player/0/0/0/2.bin", "timeline/m.s.player/0/2026-10-12.json", "movers/m.s/day/2026-10-12.json"} {
+	for _, k := range []string{"tile/m.s.player/0/0/0/2.bin", "timeline/m.s.player/0/2026-10-12.json"} {
 		if !slices.Contains(second, k) {
 			t.Errorf("%s not stored in the next round", k)
 		}
+	}
+}
+
+// TestPublishDefersOnlyIndexesNamingMissingObjects: an object that stays missing holds
+// back only the final indexes planned from the same reads (the level's timelines, the
+// mover day), not every other datastore, level and surface. Objects planned from the
+// catalog or the viewer bundle hold back none.
+func TestPublishDefersOnlyIndexesNamingMissingObjects(t *testing.T) {
+	const (
+		tl0  = "timeline/m.s.player/0/2026-10-12.json"
+		tl1  = "timeline/m.s.player/-1/2026-10-12.json"
+		mday = "movers/m.s/day/2026-10-12.json"
+	)
+	for _, tc := range []struct {
+		missing  string
+		deferred []string
+	}{
+		{"movers/m.s/window/1791763200000.bin", []string{mday}},
+		{"movers/m.s/keyframe/1791766800000.bin", []string{mday}},
+		{"tile/m.s.player/0/0/0/2.bin", []string{tl0}},
+		{"tiledelta/m.s.player/0/0/1-2.bin", []string{tl0}},
+		{"tile/m.s.player/-1/0/0/1.bin", []string{tl1}},
+		{"icons/sheet.png", nil},
+		{"palette/m.s.player/3.bin", nil},
+	} {
+		t.Run(tc.missing, func(t *testing.T) {
+			db := newFakeDB()
+			db.final = true
+			db.missing = map[string]bool{tc.missing: true}
+			s3 := newFakeS3(t)
+			p, _ := newTestPublisher(t, db, s3.target(t), t.TempDir(), Options{})
+			// The object never comes back: every round defers the same indexes and
+			// stores the others.
+			for round := 0; round < 2; round++ {
+				st, err := p.Round(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.Missing != 1 {
+					t.Fatalf("round %d: stats %v", round, st)
+				}
+				for _, k := range []string{tl0, tl1, mday} {
+					_, ok := s3.objects[k]
+					if want := !slices.Contains(tc.deferred, k); ok != want {
+						t.Errorf("round %d: %s stored %v, want %v", round, k, ok, want)
+					}
+				}
+			}
+		})
 	}
 }
 
