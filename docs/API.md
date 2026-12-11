@@ -319,6 +319,11 @@ maps calls to these paths:
 On the live server the catalog route is `catalog` and also answers `catalog.json`. Uploads
 set `Content-Encoding` (gzip by default) and `Content-Type` per object.
 
+`catalog.json` keeps its `now` until the next publish round, so the static viewer only lets
+it move its data clock forward, and keeps the catalog with the latest `now` it has read: an
+older copy from a CDN or cache does not take it back to older horizons. An export
+republished with an older clock shows after a reload.
+
 What the exporter writes ([internal/publish/README.md](../internal/publish/README.md) has
 the details):
 

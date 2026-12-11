@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 
 import { decodePalette, decodeTile, decodeTileDelta } from "../api/wire.ts";
+import { DataClock } from "./clock.ts";
 import { detectSource, HttpError, readEvents, ServerSource, StaticSource } from "./sources.ts";
 import { syntheticDataset } from "./testing/dataset.ts";
 import { MockServer } from "./testing/mockserver.ts";
@@ -102,6 +103,46 @@ test("static source: export file names, no view, consecutive deltas, client-side
   const none = await s.overlays(ds.id, 0, 0, { t0: 0, t1: 1 });
   assert.equal(none.intervals.length, 0);
   assert.ok(server.requests(/\/static\/overlays\/.*\.json$/).every(r => !r.path.includes("?")), "static overlays have no query string");
+});
+
+test("static source: the clock never steps back on a re-read or late catalog, stale catalogs are not applied", async () => {
+  // publish --every 5m: catalog.json keeps the round's `now` for five minutes, and a poll
+  // can read the next one late or a CDN edge can hand out the previous one again.
+  let perf = 0;
+  let body: unknown = null;
+  const s = new StaticSource({
+    base: "https://example.test/map/",
+    clock: new DataClock(() => perf),
+    fetch: async () => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } }),
+  });
+  const t0 = 1_700_000_000_000;
+  const a = { ...data.catalog, now: t0 };
+  const b = { ...data.catalog, now: t0 + 300_000 };
+  body = a;
+  assert.equal((await s.catalog()).now, t0);
+  assert.equal(s.now(), t0);
+  // The unchanged catalog re-read 130 s later (past RESET_MS): the clock keeps running.
+  perf = 130_000;
+  body = a;
+  await s.catalog();
+  assert.equal(s.now(), t0 + 130_000);
+  // The next round's catalog read 40 s after it was written: behind the clock, which keeps running.
+  perf = 340_000;
+  body = b;
+  assert.equal((await s.catalog()).now, b.now);
+  assert.equal(s.now(), t0 + 340_000);
+  // A stale copy of the previous catalog: the newest one stays.
+  perf = 350_000;
+  body = a;
+  assert.equal((await s.catalog()).now, b.now);
+  assert.equal(s.now(), t0 + 350_000);
+  // A catalog ahead of the clock (the tab was asleep) moves it forward.
+  const c = { ...data.catalog, now: t0 + 900_000 };
+  body = c;
+  assert.equal((await s.catalog()).now, c.now);
+  assert.equal(s.now(), c.now);
+  // boot.ts hands its catalog to keepNewest too.
+  assert.equal(s.keepNewest(b).now, c.now);
 });
 
 test("detectSource: explicit and automatic", async () => {

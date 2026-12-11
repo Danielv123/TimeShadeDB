@@ -492,6 +492,7 @@ export class StaticSource extends HttpSource implements UrlSource {
   readonly kind = "static" as const;
   readonly deltaSpan = 1;
   private readonly cacheApi: boolean;
+  private newest: Catalog | null = null;
 
   constructor(opts: HttpSourceOptions) {
     super(opts);
@@ -499,10 +500,22 @@ export class StaticSource extends HttpSource implements UrlSource {
   }
 
   async catalog(signal?: AbortSignal): Promise<Catalog> {
-    const c = await this.getJson<Catalog>("catalog.json", signal, { cache: "no-cache" });
-    if (Number.isFinite(c.now)) {
-      this.clock.observe(c.now);
+    return this.keepNewest(await this.getJson<Catalog>("catalog.json", signal, { cache: "no-cache" }));
+  }
+
+  /**
+   * The catalog to use after reading `c` (also the one boot.ts read): `c`, unless one read
+   * earlier has a later `now`. A stale copy from a CDN or browser cache then does not take the
+   * viewer back to older horizons and tile versions. The catalog's `now` only moves the data
+   * clock forward (DataClock.advance): re-reading an unchanged catalog minutes later, or a new
+   * one read late, must not step the time slider's end back.
+   */
+  keepNewest(c: Catalog): Catalog {
+    if (this.newest && c.now < this.newest.now) {
+      return this.newest;
     }
+    this.newest = c;
+    this.clock.advance(c.now);
     return c;
   }
 

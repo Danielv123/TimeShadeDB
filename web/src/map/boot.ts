@@ -158,7 +158,9 @@ async function start(src: UrlSource & (ServerSource | StaticSource), params: URL
   if (!catalog || !Array.isArray(catalog.maps)) {
     throw new Error("not a TimeShadeDB catalog");
   }
-  if (Number.isFinite(catalog.now)) {
+  if (src instanceof StaticSource) {
+    src.keepNewest(catalog);
+  } else if (Number.isFinite(catalog.now)) {
     src.clock.observe(catalog.now);
   }
   return { source: src, catalog, seed };
