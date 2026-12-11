@@ -2,7 +2,10 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -178,8 +181,8 @@ func TestDuplicateRule(t *testing.T) {
 
 // TestSourcesHold: a source holds each map it feeds at its newest applied time while it
 // was heard from within the hold; caught_up raises that to the envelope's receive time
-// without touching the clock anchor or the data clock; a reopened table holds every
-// source again from the start time.
+// without touching the clock anchor or the data clock; a reopened table knows the last
+// envelope, and the server's downtime does not count against the hold.
 func TestSourcesHold(t *testing.T) {
 	dir := t.TempDir()
 	wall := time.UnixMilli(int64(base + core.Hour))
@@ -216,15 +219,13 @@ func TestSourcesHold(t *testing.T) {
 	if a := in.anchors.Get("s"); a.Resets() != 0 || dc.Seen() != seen || in.Stats().CaughtUp != 1 {
 		t.Fatalf("caught_up touched the anchor (%d resets) or the data clock (%d -> %d)", a.Resets(), seen, dc.Seen())
 	}
-	// Quiet for longer than the hold: released.
-	wall = wall.Add(11 * time.Minute)
-	if _, ok := srcs.Holds()["m"]; ok {
-		t.Fatal("still held after the hold")
-	}
+	// The server stops 5 minutes into the source's quiet and starts again 2 hours later:
+	// the source holds for the 5 minutes of its hold left, and its last envelope is known.
+	wall = wall.Add(5 * time.Minute)
 	if err := srcs.Save(); err != nil {
 		t.Fatal(err)
 	}
-	// After a restart every saved source holds again, and its last envelope is known.
+	wall = wall.Add(2 * time.Hour)
 	again, err := OpenSources(dir, 10*time.Minute, clock)
 	if err != nil {
 		t.Fatal(err)
@@ -234,6 +235,11 @@ func TestSourcesHold(t *testing.T) {
 	}
 	if !again.Duplicate("s", 6, base+core.Hour) {
 		t.Fatal("last envelope forgotten")
+	}
+	// Quiet for longer than the hold of running time: released.
+	wall = wall.Add(6 * time.Minute)
+	if _, ok := again.Holds()["m"]; ok {
+		t.Fatal("still held after the hold")
 	}
 }
 
@@ -532,6 +538,76 @@ func TestUnknownHolds(t *testing.T) {
 	wall = wall.Add(61 * time.Minute)
 	if h := again.Holds(); len(h) != 0 {
 		t.Fatalf("unknown hold after the hold ended: %v", h)
+	}
+}
+
+// TestRestartHolds: a restart does not make the sources on record count as just heard
+// from (issue #13). A source that was released before the server stopped stays released,
+// one that was holding holds for the rest of its hold (the downtime does not count), an
+// unchanged table is rewritten every minute so the next start knows when the server
+// stopped, and a source is forgotten a week after it was really last heard from.
+func TestRestartHolds(t *testing.T) {
+	dir := t.TempDir()
+	wall := time.UnixMilli(int64(base + core.Hour))
+	clock := func() time.Time { return wall }
+	srcs, _ := OpenSources(dir, time.Hour, clock)
+	srcs.Seen("dead", "m1", base)
+	wall = wall.Add(45 * time.Minute)
+	srcs.Seen("quiet", "m2", base+45*core.Minute)
+	if err := srcs.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// The server runs on with nothing heard, then stops 31.5 minutes later: dead was
+	// released before, quiet was holding for 28.5 minutes more.
+	wall = wall.Add(30*time.Minute + 30*time.Second)
+	if err := srcs.Save(); err != nil {
+		t.Fatal(err)
+	}
+	wall = wall.Add(time.Minute)
+	if err := srcs.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "sources.json"))
+	var f sourcesFile
+	if err := json.Unmarshal(b, &f); err != nil || f.SavedMs != wall.UnixMilli() {
+		t.Fatalf("unchanged table not rewritten after a minute: saved_ms %d, want %d (%v)", f.SavedMs, wall.UnixMilli(), err)
+	}
+
+	// Started again 3 hours later.
+	wall = wall.Add(3 * time.Hour)
+	again, _ := OpenSources(dir, time.Hour, clock)
+	h := again.Holds()
+	if _, ok := h["m1"]; ok {
+		t.Fatalf("a source released before the restart holds its map again: %v", h)
+	}
+	if h["m2"] != base+45*core.Minute {
+		t.Fatalf("a source holding at the stop does not hold after the restart: %v", h)
+	}
+	wall = wall.Add(28 * time.Minute)
+	if _, ok := again.Holds()["m2"]; !ok {
+		t.Fatal("released before its hold of running time ended")
+	}
+	wall = wall.Add(time.Minute)
+	if _, ok := again.Holds()["m2"]; ok {
+		t.Fatal("still held after its hold of running time ended")
+	}
+
+	// Restarted every day while another source feeds: dead (last heard from about 5 hours
+	// before the first of these days) is forgotten a week after that, not kept forever.
+	for day := 1; day <= 7; day++ {
+		wall = wall.Add(24 * time.Hour)
+		daily, _ := OpenSources(dir, time.Hour, clock)
+		if day < 7 && daily.m["dead"] == nil {
+			t.Fatalf("dead forgotten on day %d", day)
+		}
+		daily.Seen("live", "m3", core.TimeMs(wall.UnixMilli()))
+		if err := daily.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	final, _ := OpenSources(dir, time.Hour, clock)
+	if final.m["dead"] != nil || final.m["live"] == nil {
+		t.Fatalf("sources a week after dead was last heard from: %v", final.m)
 	}
 }
 

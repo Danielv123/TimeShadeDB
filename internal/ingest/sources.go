@@ -24,10 +24,12 @@ import (
 //     backlog after a downtime lands where it belongs. A live source's W is a few seconds
 //     behind the clock, so it holds nothing back beyond that.
 //   - seen: per map, when the server last had data or a caught_up envelope for it from
-//     the source (wall clock). A source holds a map until Hold after that. Every source
-//     loaded from disk counts as seen at start, so after a server restart the horizon
-//     waits up to Hold for each source's backlog; a source that stopped for good (or
-//     stopped feeding one of its maps) releases its maps after Hold, or at once when its
+//     the source (wall clock). A source holds a map until it was quiet for Hold of the
+//     server's running time: the time the server was down (from the last save of the
+//     table to start) does not count, so after a restart a source that was holding its
+//     map when the server stopped holds it for the rest of its Hold, and its backlog from
+//     the downtime is not late. A source that stopped for good (or stopped feeding one
+//     of its maps) releases its maps after Hold, restarts included, or at once when its
 //     forwarder said it ended (an ended envelope: the game exited), until it sends again.
 //   - maps with data that no source on record feeds (HoldUnknown: a database from before
 //     sources.json, or one whose sources.json was lost) are held at their newest data
@@ -51,6 +53,12 @@ type Sources struct {
 	// unknown are the maps HoldUnknown holds, at their newest data, since start.
 	unknown map[string]core.TimeMs
 	start   int64
+	// down is how long the server was down before start: from the table's last save (or
+	// the newest time a source was heard from, for a file without one) to start. It does
+	// not count against the hold of a map last seen before start.
+	down int64
+	// saved is when Save last wrote the file (wall ms).
+	saved int64
 }
 
 type source struct {
@@ -77,9 +85,15 @@ func (e *source) mapSeen(mapKey string) int64 {
 }
 
 type sourcesFile struct {
-	Version int       `json:"version"`
+	Version int `json:"version"`
+	// SavedMs is the wall clock of the write: the server ran until about then.
+	SavedMs int64     `json:"saved_ms,omitempty"`
 	Sources []*source `json:"sources"`
 }
+
+// sourcesResave is how often Save rewrites an unchanged table, so its saved_ms tells a
+// restarted server about when the last one stopped.
+const sourcesResave = time.Minute
 
 // sourceForget is how long a source that is not heard from stays in the table.
 const sourceForget = 7 * 24 * time.Hour
@@ -109,6 +123,7 @@ func OpenSources(dir string, hold time.Duration, wall func() time.Time) (*Source
 		return s, fmt.Errorf("ingest: %s is not readable, starting without sources: %v", s.path, err)
 	}
 	now := wall()
+	last := f.SavedMs
 	for _, src := range f.Sources {
 		if src == nil || src.Src == "" || now.Sub(time.UnixMilli(src.SeenMs)) > sourceForget {
 			continue
@@ -116,16 +131,34 @@ func OpenSources(dir string, hold time.Duration, wall func() time.Time) (*Source
 		if src.Maps == nil {
 			src.Maps = map[string]core.TimeMs{}
 		}
-		// Every source counts as heard from at start: it may have a backlog to send.
-		src.SeenMs = now.UnixMilli()
-		src.MapSeen = nil
+		// SeenMs and MapSeen stay as saved: the forget check counts from when the source
+		// was really last heard from, and a source that was already released before the
+		// restart does not hold its maps again (Holds leaves out only the downtime).
+		last = max(last, src.SeenMs)
+		for _, t := range src.MapSeen {
+			last = max(last, t)
+		}
 		s.m[src.Src] = src
+	}
+	if last > 0 && last < s.start {
+		s.down = s.start - last
 	}
 	return s, nil
 }
 
 // Hold returns how long a source holds its maps after it was last heard from.
 func (s *Sources) Hold() time.Duration { return s.hold }
+
+// held reports whether e still holds mapKey at now: it was quiet for the map for no
+// more than Hold of the server's running time. Callers hold s.mu.
+func (s *Sources) held(e *source, mapKey string, now int64) bool {
+	seen := e.mapSeen(mapKey)
+	quiet := now - seen
+	if seen < s.start {
+		quiet -= s.down
+	}
+	return quiet <= s.hold.Milliseconds()
+}
 
 // HoldUnknown holds each map of newest (map key: the newest data time in the database)
 // that no source on record feeds at that time, from start (OpenSources) until Hold after
@@ -295,7 +328,7 @@ func (s *Sources) Holds() map[string]core.TimeMs {
 			continue
 		}
 		for mk, t := range e.Maps {
-			if now-e.mapSeen(mk) > s.hold.Milliseconds() {
+			if !s.held(e, mk, now) {
 				continue
 			}
 			if cur, ok := out[mk]; !ok || t < cur {
@@ -326,7 +359,7 @@ func (s *Sources) HeldBy() map[string]map[string]core.TimeMs {
 			continue
 		}
 		for mk, t := range e.Maps {
-			if now-e.mapSeen(mk) > s.hold.Milliseconds() {
+			if !s.held(e, mk, now) {
 				continue
 			}
 			if out[mk] == nil {
@@ -338,19 +371,19 @@ func (s *Sources) HeldBy() map[string]map[string]core.TimeMs {
 	return out
 }
 
-// Save writes sources.json when something changed (tmp + rename), dropping sources not
-// heard from for a week.
+// Save writes sources.json when something changed, and at least every minute while it
+// knows a source (tmp + rename), dropping sources not heard from for a week.
 func (s *Sources) Save() error {
 	if s.path == "" {
 		return nil
 	}
 	s.mu.Lock()
-	if !s.dirty {
+	now := s.wall()
+	if !s.dirty && (len(s.m) == 0 || now.UnixMilli()-s.saved < sourcesResave.Milliseconds()) {
 		s.mu.Unlock()
 		return nil
 	}
-	now := s.wall()
-	f := sourcesFile{Version: 1}
+	f := sourcesFile{Version: 1, SavedMs: now.UnixMilli()}
 	for k, e := range s.m {
 		if now.Sub(time.UnixMilli(e.SeenMs)) > sourceForget {
 			delete(s.m, k)
@@ -379,11 +412,13 @@ func (s *Sources) Save() error {
 			err = os.Rename(tmp, s.path)
 		}
 	}
+	s.mu.Lock()
 	if err != nil {
-		s.mu.Lock()
 		s.dirty = true
-		s.mu.Unlock()
+	} else {
+		s.saved = f.SavedMs
 	}
+	s.mu.Unlock()
 	return err
 }
 
