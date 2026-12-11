@@ -351,20 +351,26 @@ again as it fills the budget, so a crash during a spill or a commit loses nothin
 
 The live server keeps, per forwarder source (envelope `src`), what it needs to hold
 commits back for a source that is still sending older data and to recognise retried
-envelopes (API.md 5, "Horizon"). Written as tmp + rename about once a commit step;
-missing or unreadable means no sources known.
+envelopes (API.md 5, "Horizon"). Written as tmp + rename about once a commit step when
+something changed, and at least once a minute while a source is known; missing or
+unreadable means no sources known.
 
 ```json
-{"version": 1, "sources": [{"src": "...", "seq": 123, "recv_ms": 1791630000000,
+{"version": 1, "saved_ms": 1791630006000, "sources": [{"src": "...", "seq": 123, "recv_ms": 1791630000000,
   "seen_ms": 1791630005000, "maps": {"<map key>": 1791629999000},
   "map_seen_ms": {"<map key>": 1791630005000}}]}
 ```
 
-`maps` is, per map the source fed, the newest message time applied (or the newest
-`caught_up` time); `seq` and `recv_ms` are the last applied envelope's (absent without a
-`seq`); `seen_ms` is the server's wall clock when the source was last heard from, and
-`map_seen_ms` per map when it last had data or `caught_up` for it (optional; `seen_ms`
-for a map without an entry). Entries not heard from for 7 days are dropped. Maps with data
+`saved_ms` is the server's wall clock at the write (optional; a reader takes the newest
+`seen_ms` or `map_seen_ms` without it): the server ran until about then, and the time from
+it to the next start does not count against a source's hold. `maps` is, per map the source
+fed, the newest message time applied (or the newest `caught_up` time); `seq` and `recv_ms`
+are the last applied envelope's (absent without a `seq`); `seen_ms` is the server's wall
+clock when the source was last heard from, and `map_seen_ms` per map when it last had data
+or `caught_up` for it (optional; `seen_ms` for a map without an entry). `seen_ms` keeps its
+value across a restart, so the 7 day limit counts from when the source was really last
+heard from. `map_seen_ms` is moved later by each downtime, so the hold counts only the time
+the server ran, across any number of restarts. Entries not heard from for 7 days are dropped. Maps with data
 but no source here are held from the server's start (API.md 5, "Horizon"); that hold is
 not saved.
 

@@ -68,7 +68,7 @@ func parseServe(stdout io.Writer, args []string) (*serverOptions, error) {
 	fs.DurationVar(&o.moverGrace, "mover-grace", 15*time.Second, "how far behind the clock mover windows close (at least 10s)")
 	fs.DurationVar(&o.slowLog, "slow-log", 0, "log requests slower than this (0: off)")
 	fs.StringVar(&o.clock, "clock", "wall", "map clock: wall (live capture) or data (the newest ingested recv_ms, for replaying recorded captures)")
-	fs.DurationVar(&o.sourceHold, "source-hold", time.Hour, "how long a source that went quiet (or every source, after a restart) holds the horizon of its maps at its newest data, so its backlog is not late (0: the horizon follows the clock alone)")
+	fs.DurationVar(&o.sourceHold, "source-hold", time.Hour, "how long a source that went quiet holds the horizon of its maps at its newest data, so its backlog is not late; server downtime does not count (0: the horizon follows the clock alone)")
 	fs.StringVar(&o.pprof, "pprof", "", "serve net/http/pprof on this separate address")
 	fs.StringVar(&o.webDir, "web-dir", "", "serve the viewer from this directory instead of the embedded bundle")
 	fs.BoolVar(&o.noViewer, "no-viewer", false, "do not serve the viewer")

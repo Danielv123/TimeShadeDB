@@ -280,9 +280,12 @@ its own data, which it sends in time order, so none of it is late. A `caught_up`
 one every few seconds for a map it has nothing to send for but overlays, so its source
 holds that map nothing back), and one marked `ended` (the game
 stopped) releases the source's maps until it sends again. A source that goes quiet
-without one holds its maps until `--source-hold` after it last had data for them; every
-source in `sources.json` counts as heard from when the server starts, so after a restart
-each map waits up to `--source-hold` for its sources' backlogs. A map with data that no
+without one holds its maps until it has been quiet for them for `--source-hold`. Only time
+the server runs counts: across a restart the hold leaves out the downtime (from the last
+save of `sources.json`, at least once a minute, to the start), so a source that was holding
+a map when the server stopped holds it for the rest of its hold and its backlog from the
+downtime is not late, while a source that had already released its maps (an instance that
+was deleted or crashed) does not hold them again. A map with data that no
 source in `sources.json` feeds (for example because the file was lost) is held at its
 newest data from the start in the same way, until a source sends data
 or `caught_up` for it (its own hold then takes over) or `--source-hold` passes, so a
