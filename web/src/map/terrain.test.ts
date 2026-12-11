@@ -606,6 +606,49 @@ test("timelapse loads ahead: versions changing faster than the samples load as s
   assert.ok(!fullTiles().includes(23) && !deltas().some(d => d.endsWith("-23.bin")), "version 23 is not loaded");
 });
 
+test("timelapse loads ahead: held at the lead, the due version loads even when no sample reaches it", async () => {
+  // Versions every minute; the samples (every 8 min) fall on versions 32, 40, ... from here.
+  const { engine, catalog, ds, data, renderer } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static");
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const step = v[1].t - v[0].t;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  const drawn = (): string => {
+    const px = (renderer.lastDraws[0]?.tex as FakeTexture | undefined)?.pixels;
+    const i = px ? v.findIndex(ver => ver.pixels.length === px.length && ver.pixels.every((x, j) => x === px[j])) : -1;
+    return i >= 0 ? `v${i + 1}` : "none";
+  };
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[7].t);
+  await settle(engine, cam, vp);
+  // Version 25 is due and version 8 is drawn, which was right until version 9: exactly the lead
+  // ago, where a timelapse holds (timelapseStep).
+  const ahead = { aheadMs: 64 * step, leadMs: 16 * step };
+  engine.setTime(v[24].t, true, ahead);
+  const r = await spin(engine, cam, 300, vp);
+  assert.equal(drawn(), "v25");
+  assert.ok(r.readyUntil + ahead.leadMs > v[24].t, "playback can move on");
+});
+
+test("timelapse loads ahead: full tiles loaded ahead stay within a quarter of the texture cache", async () => {
+  // Four textures of cache: one full tile ahead fits, the nine samples do not.
+  const { engine, catalog, ds, server, data } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static", { textureBudget: 4 * 256 * 1024 });
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const step = v[1].t - v[0].t;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  const fullTiles = () => tileReqs(server).map(l => Number(l.path.replace(/^.*\/(\d+)\.bin$/, "$1")));
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[0].t);
+  await settle(engine, cam, vp);
+  server.clearLog();
+  engine.setTime(v[0].t, true, { aheadMs: 64 * step, leadMs: 8 * step });
+  // The time stays put: what loaded ahead is kept, not evicted by later samples and loaded again.
+  await spin(engine, cam, 400, vp);
+  assert.deepEqual(fullTiles(), [8]);
+  assert.equal(engine.stats().inFlight + engine.stats().queued, 0);
+});
+
 test("timelapse loads ahead: a look-ahead load in flight is not aborted when sooner work shows up", async () => {
   const { engine, catalog, ds, server, data } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static", { maxInFlight: 2 });
   const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;

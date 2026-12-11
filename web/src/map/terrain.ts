@@ -885,8 +885,8 @@ export class TerrainEngine {
         continue;
       }
       const ok = chain
-        ? this.deltaSteps(tk, rec.version, version, span).filter(st => !st.buffered).length <= MAX_DELTA_CHAIN
-        : version - rec.version <= MAX_DELTA_SPAN || this.deltaSteps(tk, rec.version, version, span).every(st => st.buffered);
+        ? this.deltaSteps(tk, rec.version, version, span, MAX_DELTA_CHAIN) !== null
+        : version - rec.version <= MAX_DELTA_SPAN || this.deltaSteps(tk, rec.version, version, span, 0) !== null;
       if (ok) {
         best = rec;
       }
@@ -900,13 +900,19 @@ export class TerrainEngine {
 
   /**
    * The deltas that move a tile from version `from` to `to`: those fetched ahead where they
-   * chain, else spans of at most `span` versions.
+   * chain, else spans of at most `span` versions. Null as soon as more than `maxFetched` of
+   * them would have to be fetched, so a long gap with one-version deltas (static exports) costs
+   * no more than the chain that is allowed.
    */
-  private deltaSteps(tk: string, from: number, to: number, span: number): { a: number; b: number; buffered: boolean }[] {
+  private deltaSteps(tk: string, from: number, to: number, span: number, maxFetched = Infinity): { a: number; b: number; buffered: boolean }[] | null {
     const steps: { a: number; b: number; buffered: boolean }[] = [];
+    let fetched = 0;
     for (let v = from; v < to; ) {
       const ahead = this.ahead.get(`${tk}@${v}`);
       const buffered = !!ahead && ahead.to <= to;
+      if (!buffered && ++fetched > maxFetched) {
+        return null;
+      }
       const b = buffered ? ahead!.to : span >= to - v ? to : v + span;
       steps.push({ a: v, b, buffered });
       v = b;
@@ -933,7 +939,10 @@ export class TerrainEngine {
     if (!stale || stale.version === null || stale.version >= want.version) {
       return -1;
     }
-    if ((timeline.changeAfter(z, x, y, stale.version) ?? -Infinity) < this.target - this.leadMs) {
+    // A timelapse holds exactly `leadMs` past where the drawn version stops being right
+    // (timelapseStep), and the look-ahead only samples later times, so at that point the due
+    // version has to load here or playback never moves on (1 ms of slack for rounding).
+    if ((timeline.changeAfter(z, x, y, stale.version) ?? -Infinity) <= this.target - this.leadMs + 1) {
       return -1;
     }
     if (z === 0 && this.useDeltas && this.deltaBase(tk, want.version)) {
@@ -963,7 +972,8 @@ export class TerrainEngine {
     const span = this.deltaSpan();
     const chain = Number.isFinite(span) && span <= 1;
     const gen = this.gen;
-    const jobs: { key: string; t: number; z: number; run: JobRun }[] = [];
+    // Full tiles: `run` null for a sample already loaded, which still takes its room in the cache.
+    const jobs: { key: string; t: number; z: number; run: JobRun | null; full: boolean }[] = [];
     const grid = Math.floor(target / stepMs) * stepMs;
     for (const [x, y, from] of tiles) {
       const tk = tileKey(z, x, y);
@@ -979,17 +989,25 @@ export class TerrainEngine {
           continue;
         }
         const w = wantFor(z, x, y, { v });
-        if (this.textures.has(w.key) || this.isMissing(w.key, tNow)) {
+        if (this.textures.has(w.key)) {
+          jobs.push({ key: w.key, t, z, run: null, full: true });
           prev = v;
           continue;
         }
-        const steps = z === 0 && this.useDeltas && prev > 0 ? this.deltaSteps(tk, prev, v, span).filter(st => !st.buffered) : null;
-        if (steps && (chain ? steps.length <= MAX_DELTA_CHAIN : v - prev <= MAX_DELTA_SPAN)) {
-          for (const { a, b } of steps) {
-            jobs.push({ key: `ahead:${tk}@${a}-${b}`, t, z, run: signal => this.fetchAhead(ds.id, tk, x, y, a, b, signal, gen) });
+        if (this.isMissing(w.key, tNow)) {
+          prev = v;
+          continue;
+        }
+        const deltas = z === 0 && this.useDeltas && prev > 0 && (chain || v - prev <= MAX_DELTA_SPAN);
+        const steps = deltas ? this.deltaSteps(tk, prev, v, span, chain ? MAX_DELTA_CHAIN : Infinity) : null;
+        if (steps) {
+          for (const { a, b, buffered } of steps) {
+            if (!buffered) {
+              jobs.push({ key: `ahead:${tk}@${a}-${b}`, t, z, run: signal => this.fetchAhead(ds.id, tk, x, y, a, b, signal, gen), full: false });
+            }
           }
         } else {
-          jobs.push({ key: w.key, t, z, run: signal => this.loadAheadFull(ds.id, w, z, x, y, signal, gen) });
+          jobs.push({ key: w.key, t, z, run: signal => this.loadAheadFull(ds.id, w, z, x, y, signal, gen), full: true });
         }
         prev = v;
       }
@@ -1005,11 +1023,22 @@ export class TerrainEngine {
         i++;
       }
     }
+    // Full tiles loaded ahead stay within a quarter of the texture cache, soonest first: past
+    // that, each new one would evict an earlier sample that is then loaded again.
+    const texBytes = this.textures.size > 0 ? this.textures.bytes / this.textures.size : 512 * 512 * 4;
+    const fullBudget = this.textures.budget / 4;
+    let fullBytes = 0;
     for (const j of jobs) {
+      if (j.full) {
+        fullBytes += texBytes;
+        if (fullBytes > fullBudget) {
+          break;
+        }
+      }
       if (i >= slots) {
         break;
       }
-      if (this.scheduler.isRunning(j.key)) {
+      if (j.run === null || this.scheduler.isRunning(j.key)) {
         continue;
       }
       const f = this.failed.get(j.key);
@@ -1116,7 +1145,8 @@ export class TerrainEngine {
   }
 
   private async loadDelta(dsId: string, base: TexRec, want: Want, x: number, y: number, signal: AbortSignal, gen: number): Promise<boolean> {
-    const steps = this.deltaSteps(base.tile, base.version!, want.version!, this.deltaSpan());
+    // Without a limit there is always a chain.
+    const steps = this.deltaSteps(base.tile, base.version!, want.version!, this.deltaSpan())!;
     let cur = base;
     let curKey = `${base.tile}@${base.ver}`;
     for (const { a, b } of steps) {
