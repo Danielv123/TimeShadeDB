@@ -55,7 +55,7 @@ type Options struct {
 // Stats count what a round did.
 type Stats struct {
 	Planned   int   // objects in the round
-	Resumed   int   // objects taken over from a stopped round's queue
+	Resumed   int   // immutable objects taken over from a stopped round's queue
 	Uploaded  int   // objects stored
 	Immutable int   // of those, immutable
 	Bytes     int64 // bytes stored
@@ -176,11 +176,11 @@ func New(src Source, dst Target, state *State, opt Options) (*Publisher, error) 
 // Close releases the compressor.
 func (p *Publisher) Close() error { return p.comp.Close() }
 
-// Round publishes once: it finishes the queue a stopped round left, then plans the
-// current objects, persists them as the queue and stores every one the target does not
-// hold yet, phase by phase. It returns ErrAuth (wrapped) when the target refuses the
-// credentials, and an error when an object could not be stored after MaxAttempts; the
-// queue is kept in both cases.
+// Round publishes once: it finishes the immutable objects of the queue a stopped round
+// left, then plans the current objects, persists them as the queue and stores every one
+// the target does not hold yet, phase by phase. It returns ErrAuth (wrapped) when the
+// target refuses the credentials, and an error when an object could not be stored after
+// MaxAttempts; the queue is kept in both cases.
 func (p *Publisher) Round(ctx context.Context) (st Stats, err error) {
 	t0 := time.Now()
 	defer func() { st.Duration = time.Since(t0) }()
@@ -189,9 +189,19 @@ func (p *Publisher) Round(ctx context.Context) (st Stats, err error) {
 		return st, err
 	}
 	if len(old) > 0 {
-		st.Resumed = len(old)
-		p.opt.Logf("publish: resuming %d queued objects", len(old))
-		if err := p.run(ctx, old, &st); err != nil {
+		// Only the immutable objects are resumed. Queued items hold no body, so a
+		// mutable one (open timeline or day index, overlays, live movers, catalog, page)
+		// would be read fresh now and could name versions that only this round's plan
+		// stores; the plan below lists them all again anyway.
+		resume := make([]Item, 0, len(old))
+		for _, it := range old {
+			if it.Immutable {
+				resume = append(resume, it)
+			}
+		}
+		st.Resumed = len(resume)
+		p.opt.Logf("publish: resuming %d queued immutable objects (%d mutable left to the new plan)", len(resume), len(old)-len(resume))
+		if err := p.run(ctx, resume, &st); err != nil {
 			return st, err
 		}
 		if err := p.state.SaveQueue(nil); err != nil {

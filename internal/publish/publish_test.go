@@ -449,8 +449,14 @@ func TestPublishResumesQueue(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("round 2: %v", err)
 	}
-	if stats.Resumed != len(queued) {
-		t.Fatalf("round 2 resumed %d, queue had %d", stats.Resumed, len(queued))
+	immutable := 0
+	for _, it := range queued {
+		if it.Immutable {
+			immutable++
+		}
+	}
+	if stats.Resumed != immutable {
+		t.Fatalf("round 2 resumed %d, queue had %d immutable objects", stats.Resumed, immutable)
 	}
 	secondPuts := s3.takePuts()
 	p2.Close()
@@ -503,6 +509,81 @@ func TestPublishResumesQueue(t *testing.T) {
 	for k := range fresh.objects {
 		if immutableKey(k) && !before[k] {
 			t.Errorf("%s stored after the first catalog", k)
+		}
+	}
+}
+
+// TestPublishResumeKeepsPhaseOrder stops a round, adds a tile version, and checks that
+// the next round stores no timeline, day index, live movers or catalog before the tile
+// versions they name: the stopped round's queue holds no bodies, so its mutable objects
+// would be read fresh and name versions only the new plan stores. Only its immutable
+// objects are resumed, and each mutable object is stored once.
+func TestPublishResumeKeepsPhaseOrder(t *testing.T) {
+	db := newFakeDB()
+	s3 := newFakeS3(t)
+	stateDir := t.TempDir()
+	ctx := context.Background()
+
+	s3.fail = func(n int, key string) int {
+		if n > 6 {
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	}
+	p1, st1 := newTestPublisher(t, listerDB{db}, s3.target(t), stateDir, Options{Workers: 1, MaxAttempts: 2})
+	if _, err := p1.Round(ctx); err == nil {
+		t.Fatal("round 1 did not fail")
+	}
+	queued, err := st1.LoadQueue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	immutable := 0
+	for _, it := range queued {
+		if it.Immutable {
+			immutable++
+		}
+	}
+	if immutable == 0 || immutable == len(queued) {
+		t.Fatalf("queue holds %d immutable of %d objects", immutable, len(queued))
+	}
+	p1.Close()
+	st1.Close()
+	s3.takePuts()
+
+	// A new version of z0 tile (0, 0) before the next round.
+	db.bump(core.TileCoord{})
+	s3.fail = nil
+	p2, _ := newTestPublisher(t, listerDB{db}, s3.target(t), stateDir, Options{Workers: 1})
+	stats, err := p2.Round(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Resumed != immutable {
+		t.Fatalf("resumed %d, the queue held %d immutable objects", stats.Resumed, immutable)
+	}
+	puts := s3.takePuts()
+	for _, k := range []string{"tile/m.s.player/0/0/0/4.bin", "tiledelta/m.s.player/0/0/3-4.bin"} {
+		if !slices.Contains(puts, k) {
+			t.Fatalf("%s not stored: %v", k, puts)
+		}
+	}
+	seen := map[string]int{}
+	lastImmutable := -1
+	for i, k := range puts {
+		seen[k]++
+		if immutableKey(k) {
+			lastImmutable = i
+		}
+	}
+	for i, k := range puts {
+		if !immutableKey(k) && i < lastImmutable {
+			t.Errorf("%s stored before %s", k, puts[lastImmutable])
+		}
+	}
+	for k, n := range seen {
+		if n > 1 {
+			t.Errorf("%s stored %d times", k, n)
 		}
 	}
 }

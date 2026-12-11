@@ -387,6 +387,8 @@ export type PerfEventName =
   | "view.full"
   | "time.change"
   | "timelapse.frame"
+  | "timelapse.buffering"
+  | "timelapse.resume"
   | "movers.frame"
   | "longtask";
 
