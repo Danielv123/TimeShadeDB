@@ -63,8 +63,9 @@ type tailer struct {
 	// increase line by line. lastTick is the newest tick posted, for caught_up envelopes.
 	lastRecv int64
 	lastTick int64
-	// lastSent is when the tailer last posted (data or caught_up), for heartbeat.
-	lastSent time.Time
+	// lastHeld is when the tailer last posted a line the server holds the map's horizon
+	// for (horizonLine) or a caught_up envelope, for heartbeatDue.
+	lastHeld time.Time
 }
 
 // tailFile is the state of one capture file: the bytes acknowledged, and a hash of its
@@ -503,8 +504,26 @@ func (t *tailer) caughtUp(ctx context.Context, ended bool) error {
 	if err := t.sendRetry(ctx, body.Bytes()); err != nil {
 		return err
 	}
-	t.lastSent = t.now()
+	t.lastHeld = t.now()
 	return nil
+}
+
+// heartbeatDue reports whether a caught_up envelope is due (pass posted everything it
+// read): no line that holds the map's horizon (horizonLine) and no caught_up went for
+// every.
+// Lines with only overlays do not put it off: the server holds no horizon for them, so a
+// game whose display panels change every few seconds, with nothing else going on, kept
+// its map held at its last chunk update for the server's --source-hold.
+func (t *tailer) heartbeatDue(every time.Duration) bool {
+	return every > 0 && t.now().Sub(t.lastHeld) >= every
+}
+
+// horizonLine reports whether an envelope line has a message the server holds the map's
+// horizon for: a chunk update, a mover sample or a resync's end (ingest's batch.holds).
+// A quoted "type" inside a string value is escaped, so it does not match.
+func horizonLine(line []byte) bool {
+	return bytes.Contains(line, []byte(`"type":"chunk"`)) || bytes.Contains(line, []byte(`"type":"move"`)) ||
+		bytes.Contains(line, []byte(`"type":"resynced"`))
 }
 
 // statusError is a status other than 200 from ingest.
@@ -545,11 +564,13 @@ func (t *tailer) post(ctx context.Context, lines []tline) (int, error) {
 	var body bytes.Buffer
 	zw := gzip.NewWriter(&body)
 	n := 0
+	held := false
 	for _, tl := range lines {
 		line := bytes.TrimSpace(tl.b)
 		if len(line) < 2 || line[0] != '{' {
 			continue
 		}
+		held = held || horizonLine(line)
 		t.seq++
 		t.lastRecv = max(t.lastRecv, tl.recv)
 		fmt.Fprintf(zw, `{"src":%s,"map":%s,"recv_ms":%d,"seq":%d`, jsonString(t.src), jsonString(t.mapKey), tl.recv, t.seq)
@@ -574,7 +595,9 @@ func (t *tailer) post(ctx context.Context, lines []tline) (int, error) {
 		return 0, err
 	}
 	t.posted += int64(n)
-	t.lastSent = t.now()
+	if held {
+		t.lastHeld = t.now()
+	}
 	return n, nil
 }
 
@@ -666,7 +689,7 @@ func runTail(ctx context.Context, stdout, stderr io.Writer, args []string) error
 	poll := fs.Duration("poll", time.Second, "how often to look for new lines")
 	batch := fs.Int("batch-bytes", 1<<20, "largest request body before compression")
 	once := fs.Bool("once", false, "forward what is there now and exit")
-	heartbeat := fs.Duration("heartbeat", 5*time.Second, "while there is nothing new to post, send a caught_up envelope this often, so the server does not hold the map for this source (0: never; one is always sent when tail stops, marked ended when the game looks stopped)")
+	heartbeat := fs.Duration("heartbeat", 5*time.Second, "while there is nothing new to post but overlays, send a caught_up envelope this often, so the server does not hold the map for this source (0: never; one is always sent when tail stops, marked ended when the game looks stopped)")
 	state := fs.String("state", "", "file that keeps the acknowledged offsets across restarts (default <dir>/timeshadedb-tail.state.json; - for none)")
 	quiet := fs.Bool("quiet", false, "log only errors")
 	if err := fs.Parse(args); err != nil {
@@ -741,7 +764,7 @@ func runTail(ctx context.Context, stdout, stderr io.Writer, args []string) error
 			fmt.Fprintf(stdout, "posted %d envelopes\n", t.posted)
 			return nil
 		}
-		if n == 0 && *heartbeat > 0 && t.now().Sub(t.lastSent) >= *heartbeat {
+		if t.heartbeatDue(*heartbeat) {
 			if err := t.caughtUp(ctx, false); err != nil {
 				if ctx.Err() != nil {
 					return stopped()

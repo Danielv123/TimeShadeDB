@@ -3,9 +3,9 @@
 //
 // The instance side: Lua's capture module prints envelopes on the IPC channel timeshade:out; this
 // stamps each with its arrival time, splits it by map, and sends what arrived to the controller about once a second,
-// as a request: what the controller did not take stays queued. A map without envelopes for a few seconds gets a
-// caught_up envelope, and every map an ended one when the instance stops, so the map server holds a map's horizon back
-// only for an instance that still has data of it to send (docs/API.md 5, "Horizon").
+// as a request: what the controller did not take stays queued. A map without data that holds its horizon for a few
+// seconds gets a caught_up envelope, and every map an ended one when the instance stops, so the map server holds a
+// map's horizon back only for an instance that still has data of it to send (docs/API.md 5, "Horizon").
 // It configures the capture over RCON at every start, on a gridworld.tile change and on a new controller session.
 import * as lib from "@clusterio/lib";
 import type { InstancePluginContext } from "@clusterio/host";
@@ -26,8 +26,23 @@ export const MAX_EVENT_BYTES = 1 << 20;
  */
 export const MAX_PENDING_BYTES = 32 << 20;
 export const MAX_PENDING_DISK_BYTES = 4 * 1024 ** 3;
-/** A map without envelopes this long gets a caught_up envelope. */
+/** A map without an envelope that holds its horizon (holdsHorizon) this long gets a caught_up envelope. */
 export const HEARTBEAT_MS = 5000;
+/**
+ * The messages the map server holds a map's horizon for: chunk updates, mover samples and a resync's end (ingest's
+ * batch.holds). Overlays, map info and adopts hold nothing.
+ */
+const HORIZON_TYPES = new Set(["chunk", "move", "resynced"]);
+
+/**
+ * Whether env holds its map's horizon on the map server: a caught_up envelope, or one with a HORIZON_TYPES message. Only
+ * these put off a map's caught_up, so a map that gets only overlays (a gridworld tile with a few display panels, which
+ * change up to PANEL_RATE times a minute) still gets one; else the instance kept holding the map at its last chunk
+ * update for the server's --source-hold, and with it the terrain of every tile of the world's map.
+ */
+export function holdsHorizon(env: Envelope): boolean {
+	return env.caught_up === true || env.msgs.some(m => HORIZON_TYPES.has((m as { type?: unknown } | null)?.type as string));
+}
 /** After failed requests the next try waits twice as long each time, up to this; a new or resumed link tries at once. */
 export const MAX_RETRY_MS = 15_000;
 
@@ -68,7 +83,10 @@ export default async function loadInstancePlugin(context: InstancePluginContext,
 	let diskDropped = 0;
 	/** The newest tick Lua sent (-1: none yet). */
 	let lastTick = -1;
-	/** When an envelope of each map was last queued, and when Lua's first envelope came (for maps without one yet). */
+	/**
+	 * When an envelope of each map that holds its horizon (holdsHorizon) was last queued, and when Lua's first envelope
+	 * came (for maps without one yet).
+	 */
 	const queued = new Map<string, number>();
 	let firstMs = 0;
 	/**
@@ -117,7 +135,9 @@ export default async function loadInstancePlugin(context: InstancePluginContext,
 	function enqueue(envs: Envelope[]) {
 		const toDisk: string[] = [];
 		for (const env of envs) {
-			queued.set(env.map, now());
+			if (holdsHorizon(env)) {
+				queued.set(env.map, now());
+			}
 			const json = JSON.stringify(env);
 			if (disk && (toDisk.length > 0 || !disk.empty || fromSeg !== undefined || pendingBytes + json.length > MAX_PENDING_BYTES)) {
 				toDisk.push(json);
@@ -181,7 +201,10 @@ export default async function loadInstancePlugin(context: InstancePluginContext,
 		enqueue(envs);
 	}
 
-	/** caught_up for each map without an envelope for HEARTBEAT_MS (once Lua has sent anything), busy maps or not. */
+	/**
+	 * caught_up for each map without an envelope that holds its horizon for HEARTBEAT_MS (once Lua has sent anything),
+	 * busy maps or not; overlays queued meanwhile go before it.
+	 */
 	function heartbeat() {
 		if (lastTick < 0) {
 			return;

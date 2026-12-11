@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -459,6 +460,71 @@ func TestTailStampsFromFile(t *testing.T) {
 	}
 	if cu := fi.envs[len(fi.envs)-1]; cu["caught_up"] != true || cu["ended"] != nil {
 		t.Fatalf("caught_up of a running game %v", cu)
+	}
+}
+
+// TestTailHeartbeatOverlays: lines with only overlays do not put off the heartbeat's
+// caught_up (the server holds no horizon for them, issue #12); chunk updates, mover
+// samples and a resync's end do.
+func TestTailHeartbeatOverlays(t *testing.T) {
+	fi := &fakeIngest{}
+	ts := httptest.NewServer(fi)
+	defer ts.Close()
+	dir := t.TempDir()
+	now := time.UnixMilli(1_791_000_000_000)
+	tl := &tailer{dir: dir, url: ts.URL, src: "standalone:x", mapKey: "m", batchBytes: 1 << 20,
+		client: ts.Client(), logf: func(string, ...any) {}, now: func() time.Time { return now },
+		sleep: func(context.Context, time.Duration) error { return nil }, offsets: map[string]*tailFile{}}
+	path := filepath.Join(dir, "a.ndjson")
+	var content string
+	tick := 0
+	appendLine := func(msgs string) {
+		tick += 120
+		content += fmt.Sprintf(`{"v":1,"tick":%d,"msgs":[%s]}`+"\n", tick, msgs)
+		os.WriteFile(path, []byte(content), 0o644)
+		os.Chtimes(path, now, now)
+	}
+	// One pass of the tail loop every 2 s: post what is new, then a caught_up if due.
+	step := func(msgs string) bool {
+		now = now.Add(2 * time.Second)
+		if msgs != "" {
+			appendLine(msgs)
+		}
+		if n, err := tl.pass(context.Background()); err != nil || (msgs != "" && n != 1) {
+			t.Fatalf("pass: %d %v", n, err)
+		}
+		return tl.heartbeatDue(5 * time.Second)
+	}
+	const chunk = `{"type":"chunk","s":"nauvis","f":"player","x":0,"y":0,"d":"eJzt"}`
+	const panel = `{"type":"panel","s":"nauvis","f":"player","x":1,"y":2,"text":"\"type\":\"chunk\""}`
+	if step(chunk) {
+		t.Fatal("caught_up due right after a chunk update")
+	}
+	tl.lastHeld = now // as the loop's caught_up would
+	// A display panel changes every 2 s, nothing else: the caught_up is due all the same.
+	due := 0
+	for range 6 {
+		if step(panel) {
+			due++
+			if err := tl.caughtUp(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if due != 2 {
+		t.Fatalf("caught_up due %d times in 12 s of panel changes, want 2 (every 5 s)", due)
+	}
+	// Chunk updates, mover samples and a resync's end put it off.
+	for _, m := range []string{chunk, panel + "," + `{"type":"move","s":"nauvis","m":[]}`, `{"type":"resynced","trace":"t.1"}`, chunk} {
+		if step(m) {
+			t.Fatalf("caught_up due after %s", m)
+		}
+	}
+	// With nothing new it comes as before.
+	step("")
+	step("")
+	if !step("") {
+		t.Fatal("no caught_up when idle")
 	}
 }
 

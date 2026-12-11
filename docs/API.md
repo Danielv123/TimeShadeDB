@@ -277,8 +277,8 @@ windows as live meanwhile. A source that is behind
 (a forwarder catching up after it, the network or the server was down) holds the map at
 its own data, which it sends in time order, so none of it is late. A `caught_up` envelope
 (PROTOCOL.md 1) raises the source's time for its map to its `recv_ms` (a forwarder sends
-one every few seconds for a map it has nothing to send for, so its source holds that map
-nothing back), and one marked `ended` (the game
+one every few seconds for a map it has nothing to send for but overlays, so its source
+holds that map nothing back), and one marked `ended` (the game
 stopped) releases the source's maps until it sends again. A source that goes quiet
 without one holds its maps until `--source-hold` after it last had data for them; every
 source in `sources.json` counts as heard from when the server starts, so after a restart
@@ -429,7 +429,8 @@ the file's modification time for its last line, counted back by ticks for the li
 before it), so a backlog (a tailer that was stopped, a server that was down, a recorded
 capture posted with `--once`) keeps its times and is posted as fast as the server takes
 it. Once it has posted everything it sends a `caught_up` envelope, and again every
-`--heartbeat` (5 s) while nothing new arrives, and one when it stops (at the end of
+`--heartbeat` (5 s) while nothing new arrives but overlays (lines without a `chunk`, `move`
+or `resynced` message, which hold no horizon), and one when it stops (at the end of
 `--once`, or on interrupt), marked `ended` when the newest file has not changed for 10 s
 (the game is not running). So `--once` on the files of a game that is still running
 leaves the map held at its last line for `--source-hold`: the next run (or a tailer that

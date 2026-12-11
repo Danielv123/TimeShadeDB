@@ -38,12 +38,14 @@ line at 60 x `speed` ticks a second (never earlier than an earlier line's stamp,
 strictly increasing per line). A game that ran slower than that, or paused, gives stamps
 later than the truth, which the anchor allows.
 
-Forwarders send `caught_up` envelopes while they have nothing to send: `timeshadedb tail`
-every few seconds once it has posted everything in the directory, and when it stops
-(`ended` when the newest file has not changed for 10 s, so the game is not running); the
-Clusterio instance for each of its maps that had no envelope for 5 s, queued after
-everything that waits (so a map without data is not held back while the instance's other
-map is busy), and `ended` for every map when the instance stops. A forwarder that stops
+Forwarders send `caught_up` envelopes while they have nothing to send that holds a map's
+horizon (a `chunk`, `move` or `resynced` message; overlays, `map` and `adopt` hold nothing,
+API.md 5): `timeshadedb tail` every few seconds once it has posted everything in the
+directory, and when it stops (`ended` when the newest file has not changed for 10 s, so the
+game is not running); the Clusterio instance for each of its maps that had no such envelope
+for 5 s, queued after everything that waits (so a map without data is not held back while
+the instance's other map is busy, or while it gets display panel changes and nothing
+else), and `ended` for every map when the instance stops. A forwarder that stops
 without one (killed, or its host lost) leaves its source holding its maps for the server's
 `--source-hold`, so the lines it still has are not late when it comes back.
 
