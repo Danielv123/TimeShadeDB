@@ -27,7 +27,7 @@ afterEach(async () => {
   }
 });
 
-async function setup(opts: SyntheticOptions, kind: "server" | "static" = "server", engineOpts: { textureBudget?: number; maxInFlight?: number } = {}, mutate?: (d: MockDataset) => void) {
+async function setup(opts: SyntheticOptions, kind: "server" | "static" = "server", engineOpts: { textureBudget?: number; aheadBudget?: number; maxInFlight?: number } = {}, mutate?: (d: MockDataset) => void) {
   const data = syntheticDataset(opts);
   mutate?.(data);
   const server = await new MockServer(data).start();
@@ -646,6 +646,33 @@ test("timelapse loads ahead: full tiles loaded ahead stay within a quarter of th
   // The time stays put: what loaded ahead is kept, not evicted by later samples and loaded again.
   await spin(engine, cam, 400, vp);
   assert.deepEqual(fullTiles(), [8]);
+  assert.equal(engine.stats().inFlight + engine.stats().queued, 0);
+});
+
+test("timelapse loads ahead: delta bodies stay within their budget, soonest first, and are not fetched again", async () => {
+  // A budget of the first 6 deltas, while the 32-version look-ahead wants 32 of them.
+  const probe = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static");
+  let budget = 0;
+  for (let a = 1; a <= 6; a++) {
+    budget += (await probe.source.tileDelta(probe.ds.id, 0, 0, a, a + 1, new AbortController().signal)).byteLength;
+  }
+  const { engine, catalog, ds, data } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static", { aheadBudget: budget });
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const step = v[1].t - v[0].t;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[0].t);
+  await settle(engine, cam, vp);
+  perf().reset();
+  // The time stays put: the deltas buffered are kept, not dropped for later ones and fetched again.
+  engine.setTime(v[0].t, true, { aheadMs: 32 * step, leadMs: 4 * step });
+  await spin(engine, cam, 400, vp);
+  const keys = events("tile.request").map(e => String(e.detail?.key));
+  assert.ok(keys.length > 0, "some deltas load ahead");
+  assert.ok(keys.length < 32, `only what fits the budget loads ahead (${keys.length})`);
+  assert.deepEqual(keys, [...new Set(keys)], "nothing is fetched twice");
+  assert.deepEqual(keys, keys.map((_, i) => `ahead:0/0/0@${i + 1}-${i + 2}`), "soonest first");
   assert.equal(engine.stats().inFlight + engine.stats().queued, 0);
 });
 

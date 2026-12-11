@@ -50,8 +50,10 @@ const MAX_DELTA_SPAN = 256;
 const MAX_DELTA_CHAIN = 4;
 /** Timelapse look-ahead: versions sampled per tile over the look-ahead span. */
 const AHEAD_SAMPLES = 8;
-/** Bytes of delta bodies fetched ahead that are kept (oldest dropped first). */
+/** Bytes of delta bodies fetched ahead that are kept (the latest due dropped first). */
 const AHEAD_BUDGET = 8 * 1024 * 1024;
+/** Size guessed for a delta body fetched ahead before any has arrived. */
+const AHEAD_DELTA_GUESS = 64 * 1024;
 
 export interface TerrainOptions {
   source: DataSource;
@@ -59,6 +61,8 @@ export interface TerrainOptions {
   loader?: TileLoader;
   maxInFlight?: number;
   textureBudget?: number;
+  /** Bytes of delta bodies kept for the timelapse look-ahead (default 8 MiB). */
+  aheadBudget?: number;
   /** Ask the host for another frame (data arrived). */
   requestRedraw?(): void;
   now?(): number;
@@ -141,8 +145,9 @@ export class TerrainEngine {
    * Timelapse: delta bodies fetched ahead, by `${tile}@${from}`. They are applied only when
    * playback reaches their version (applying one early would patch the texture on screen).
    */
-  private readonly ahead = new Map<string, { to: number; buffer: ArrayBuffer }>();
+  private readonly ahead = new Map<string, { to: number; t: number; buffer: ArrayBuffer }>();
   private aheadBytes = 0;
+  private readonly aheadBudget: number;
   /** Request keys planAhead started (a later version loading early does not hold up the current one). */
   private readonly aheadKeys = new Set<string>();
   private gen = 0;
@@ -181,6 +186,7 @@ export class TerrainEngine {
         perfEvent("tile.abort", { key });
       },
     });
+    this.aheadBudget = opts.aheadBudget ?? AHEAD_BUDGET;
     this.textures = new ByteLru<string, TexRec>({
       budget: opts.textureBudget ?? DEFAULT_TEXTURE_BUDGET,
       onEvict: (key, rec) => {
@@ -972,8 +978,9 @@ export class TerrainEngine {
     const span = this.deltaSpan();
     const chain = Number.isFinite(span) && span <= 1;
     const gen = this.gen;
-    // Full tiles: `run` null for a sample already loaded, which still takes its room in the cache.
-    const jobs: { key: string; t: number; z: number; run: JobRun | null; full: boolean }[] = [];
+    // `run` null for a sample already loaded (or a delta already buffered), which still takes its room.
+    const jobs: { key: string; t: number; z: number; run: JobRun | null; full: boolean; bytes: number }[] = [];
+    const deltaGuess = this.ahead.size > 0 ? this.aheadBytes / this.ahead.size : Math.min(AHEAD_DELTA_GUESS, this.aheadBudget / 16);
     const grid = Math.floor(target / stepMs) * stepMs;
     for (const [x, y, from] of tiles) {
       const tk = tileKey(z, x, y);
@@ -990,7 +997,7 @@ export class TerrainEngine {
         }
         const w = wantFor(z, x, y, { v });
         if (this.textures.has(w.key)) {
-          jobs.push({ key: w.key, t, z, run: null, full: true });
+          jobs.push({ key: w.key, t, z, run: null, full: true, bytes: 0 });
           prev = v;
           continue;
         }
@@ -1002,12 +1009,15 @@ export class TerrainEngine {
         const steps = deltas ? this.deltaSteps(tk, prev, v, span, chain ? MAX_DELTA_CHAIN : Infinity) : null;
         if (steps) {
           for (const { a, b, buffered } of steps) {
-            if (!buffered) {
-              jobs.push({ key: `ahead:${tk}@${a}-${b}`, t, z, run: signal => this.fetchAhead(ds.id, tk, x, y, a, b, signal, gen), full: false });
+            const key = `ahead:${tk}@${a}-${b}`;
+            if (buffered) {
+              jobs.push({ key, t, z, run: null, full: false, bytes: this.ahead.get(`${tk}@${a}`)?.buffer.byteLength ?? 0 });
+            } else {
+              jobs.push({ key, t, z, run: signal => this.fetchAhead(ds.id, tk, x, y, a, b, t, signal, gen), full: false, bytes: deltaGuess });
             }
           }
         } else {
-          jobs.push({ key: w.key, t, z, run: signal => this.loadAheadFull(ds.id, w, z, x, y, signal, gen), full: true });
+          jobs.push({ key: w.key, t, z, run: signal => this.loadAheadFull(ds.id, w, z, x, y, signal, gen), full: true, bytes: 0 });
         }
         prev = v;
       }
@@ -1023,17 +1033,21 @@ export class TerrainEngine {
         i++;
       }
     }
-    // Full tiles loaded ahead stay within a quarter of the texture cache, soonest first: past
-    // that, each new one would evict an earlier sample that is then loaded again.
+    // Full tiles loaded ahead stay within a quarter of the texture cache and delta bodies
+    // within the look-ahead budget, soonest first (counting what is already loaded or on its
+    // way): past that, each new one would evict an earlier one that is then loaded again.
     const texBytes = this.textures.size > 0 ? this.textures.bytes / this.textures.size : 512 * 512 * 4;
     const fullBudget = this.textures.budget / 4;
     let fullBytes = 0;
+    let deltaBytes = 0;
     for (const j of jobs) {
       if (j.full) {
         fullBytes += texBytes;
-        if (fullBytes > fullBudget) {
-          break;
-        }
+      } else {
+        deltaBytes += j.bytes;
+      }
+      if (fullBytes > fullBudget || deltaBytes > this.aheadBudget) {
+        break;
       }
       if (i >= slots) {
         break;
@@ -1055,7 +1069,7 @@ export class TerrainEngine {
   }
 
   /** Timelapse: fetches a delta body ahead of time and keeps it until playback gets there. */
-  private async fetchAhead(dsId: string, tk: string, x: number, y: number, a: number, b: number, signal: AbortSignal, gen: number): Promise<void> {
+  private async fetchAhead(dsId: string, tk: string, x: number, y: number, a: number, b: number, t: number, signal: AbortSignal, gen: number): Promise<void> {
     const key = `ahead:${tk}@${a}-${b}`;
     try {
       const t0 = this.now();
@@ -1077,13 +1091,21 @@ export class TerrainEngine {
         this.aheadBytes -= old.buffer.byteLength;
         this.ahead.delete(k);
       }
-      this.ahead.set(k, { to: b, buffer });
+      this.ahead.set(k, { to: b, t, buffer });
       this.aheadBytes += buffer.byteLength;
-      for (const [ok, e] of this.ahead) {
-        if (this.aheadBytes <= AHEAD_BUDGET) {
-          break;
+      // Over the budget (the size guess was low): drop the bodies due last, which planAhead
+      // then leaves until playback gets nearer, rather than the ones due first.
+      while (this.aheadBytes > this.aheadBudget) {
+        let last: string | null = null;
+        let lastT = -Infinity;
+        for (const [ok, e] of this.ahead) {
+          if (e.t >= lastT) {
+            last = ok;
+            lastT = e.t;
+          }
         }
-        this.ahead.delete(ok);
+        const e = this.ahead.get(last!)!;
+        this.ahead.delete(last!);
         this.aheadBytes -= e.buffer.byteLength;
       }
       this.failed.delete(key);

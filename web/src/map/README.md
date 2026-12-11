@@ -63,12 +63,13 @@ hooks) and `layer.ts` (`MapLayer`).
    a fixed grid (every version, when they change slower than that). Each loads as deltas
    from the previous sample when that takes at most 4 requests (static exports; any span
    up to 256 versions on the server), else as a full tile. Delta bodies are kept in memory
-   (up to 8 MiB) and applied only when playback reaches their version, since applying one
-   patches the texture on screen; full tiles are separate textures, not drawn before their
-   time, and take at most a quarter of the texture cache (the soonest first). A tile whose
-   due version only a full tile would bring, while the version on screen is less than 0.5 s
-   of playback old, leaves it to the look-ahead rather than chase every version with full
-   tiles. Once playback holds at that 0.5 s, the due version loads.
+   (up to 8 MiB, the soonest first, counting the ones on their way) and applied only when
+   playback reaches their version, since applying one patches the texture on screen; full
+   tiles are separate textures, not drawn before their time, and take at most a quarter of
+   the texture cache (the soonest first). A tile whose due version only a full tile would
+   bring, while the version on screen is less than 0.5 s of playback old, leaves it to the
+   look-ahead rather than chase every version with full tiles. Once playback holds at that
+   0.5 s, the due version loads.
 6. Textures live in a GPU-byte LRU (default 160 MiB); what the frame draws is pinned.
 
 Requests are planned in a microtask as soon as data arrives (not on the next animation
