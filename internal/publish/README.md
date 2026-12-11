@@ -117,7 +117,9 @@ The state directory holds:
 
 A round:
 
-1. finishes the queue a stopped round left (in its order), then
+1. finishes the immutable objects of the queue a stopped round left (in its order), then
+   (its mutable objects are not resumed: the queue holds no bodies, so they would be read
+   fresh and could name versions only the new plan stores; the plan lists them again)
 2. plans: reads the catalog, the timelines and the mover day indexes; a final timeline or day
    index the state records as stored is not read again (it was stored after everything it
    names, below), so later rounds only read the open days;
@@ -172,9 +174,9 @@ Objects are never deleted. Publishing a different database to the same target ne
 `go test ./internal/publish ./cmd/timeshadedb -run 'Publish|SigV4|S3|State|Keyframe|Dir|Handler|Static|Valid'`:
 SigV4 against AWS's published PUT and GET examples; a fake S3 endpoint that verifies every
 signature; change detection over rounds (unchanged, new version, day becoming final); a queue
-resumed after a failing endpoint and after a cancelled round; auth and refused objects; final
-indexes deferred while an object is missing; the keyframe policy; the directory target and
-`publish-serve`; a torn state log; and, in `cmd/timeshadedb`, an imported database exported
+resumed after a failing endpoint and after a cancelled round, and without storing a mutable
+object before a tile version added since; auth and refused objects; final indexes deferred
+while an object is missing; the keyframe policy; the directory target and `publish-serve`; a torn state log; and, in `cmd/timeshadedb`, an imported database exported
 to a directory (every version a timeline names is there), to a fake S3 endpoint, and from a
 running `serve`.
 

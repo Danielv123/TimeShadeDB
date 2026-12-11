@@ -23,8 +23,9 @@ import (
 //     records and at the end of each phase; a record lost in a crash only means the
 //     object is stored again, which is harmless.
 //   - queue.json: the objects of the round in progress, written (atomically) before the
-//     round uploads anything and removed when it ends. A restarted publisher finishes
-//     this queue, in its order, before it plans a new round.
+//     round uploads anything and removed when it ends. A restarted publisher stores
+//     this queue's immutable objects, in its order, before it plans a new round (the
+//     plan lists the mutable ones again).
 //
 // done.log is rewritten without its superseded lines at open when it has grown to more
 // than twice its live records.
