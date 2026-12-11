@@ -367,8 +367,10 @@ it to the next start does not count against a source's hold. `maps` is, per map 
 fed, the newest message time applied (or the newest `caught_up` time); `seq` and `recv_ms`
 are the last applied envelope's (absent without a `seq`); `seen_ms` is the server's wall
 clock when the source was last heard from, and `map_seen_ms` per map when it last had data
-or `caught_up` for it (optional; `seen_ms` for a map without an entry). Both keep their
-values across a restart. Entries not heard from for 7 days are dropped. Maps with data
+or `caught_up` for it (optional; `seen_ms` for a map without an entry). `seen_ms` keeps its
+value across a restart, so the 7 day limit counts from when the source was really last
+heard from. `map_seen_ms` is moved later by each downtime, so the hold counts only the time
+the server ran, across any number of restarts. Entries not heard from for 7 days are dropped. Maps with data
 but no source here are held from the server's start (API.md 5, "Horizon"); that hold is
 not saved.
 

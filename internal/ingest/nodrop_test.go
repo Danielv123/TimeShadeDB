@@ -583,7 +583,19 @@ func TestRestartHolds(t *testing.T) {
 	if h["m2"] != base+45*core.Minute {
 		t.Fatalf("a source holding at the stop does not hold after the restart: %v", h)
 	}
-	wall = wall.Add(28 * time.Minute)
+
+	// It stops again 10 minutes later, before quiet came back, and is started 2 hours
+	// after that: neither downtime counts, so quiet holds for the 18.5 minutes it has left.
+	wall = wall.Add(10 * time.Minute)
+	if err := again.Save(); err != nil {
+		t.Fatal(err)
+	}
+	wall = wall.Add(2 * time.Hour)
+	again, _ = OpenSources(dir, time.Hour, clock)
+	if h := again.Holds(); h["m2"] != base+45*core.Minute {
+		t.Fatalf("a second restart releases a source with hold left: %v", h)
+	}
+	wall = wall.Add(18 * time.Minute)
 	if _, ok := again.Holds()["m2"]; !ok {
 		t.Fatal("released before its hold of running time ended")
 	}
