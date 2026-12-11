@@ -26,9 +26,9 @@ const (
 )
 
 // Phases: everything a file names is stored before the file. Immutable data first, then
-// the final timelines and day indexes that name it (only when every data object of the
-// round was stored: a stored final index is never read again, see planDatastore), then
-// the mutable data, then the catalog, then the page.
+// the final timelines and day indexes that name it (each only when every data object of
+// the round it names was stored, see heldBack: a stored final index is never read again,
+// see planDatastore), then the mutable data, then the catalog, then the page.
 const (
 	phaseImmutable = 0
 	phaseIndexes   = 1
@@ -224,6 +224,39 @@ func (p *planner) planDatastore(ctx context.Context, d core.CatalogDatastore, to
 		return nil
 	}
 	return p.planOverlays(ctx, d.ID, id, z0)
+}
+
+// heldBack returns what the data object key holds back while it is not stored: the
+// prefix of its level's timeline keys for a tile ("timeline/{ds}/{z}/"; z0 for a delta),
+// its day index's key for a mover window or keyframe (a day index lists the windows and
+// keyframes of its UTC day, docs/API.md 3). Other objects (icons, palettes, viewer
+// assets) are named by no final index: "".
+func heldBack(key string) string {
+	parts := strings.Split(key, "/")
+	switch {
+	case parts[0] == "tile" && len(parts) == 6:
+		return "timeline/" + parts[1] + "/" + parts[2] + "/"
+	case parts[0] == "tiledelta" && len(parts) == 5:
+		return "timeline/" + parts[1] + "/0/"
+	case parts[0] == "movers" && len(parts) == 4 && (parts[2] == "window" || parts[2] == "keyframe"):
+		t, err := strconv.ParseInt(strings.TrimSuffix(parts[3], ".bin"), 10, 64)
+		if err != nil {
+			return "movers/" + parts[1] + "/day/" // any day of the surface
+		}
+		return "movers/" + parts[1] + "/day/" + core.UTCDay(core.TimeMs(t)) + ".json"
+	}
+	return ""
+}
+
+// holds says whether a final index is held back by an object not stored (held is a set
+// of heldBack results).
+func holds(held map[string]bool, key string) bool {
+	for h := range held {
+		if strings.HasPrefix(key, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // fullVersion says whether version v of a tile whose newest version is latest is
