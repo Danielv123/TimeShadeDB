@@ -148,7 +148,9 @@ Objects are never deleted. Publishing a different database to the same target ne
 - A static export has no live coarse content, so its coarse levels lag z0 by the pyramid
   schedule (`internal/pyramid` `DefaultIntervals`: 15 minutes at z-1, an hour at z-2, 8 hours
   at z <= -3). With `--from` the zoomed-out map can be that far behind. An offline database
-  (`--db` after an import) is built to its horizon.
+  (`--db` after an import) is built to its horizon. The server's `--pyramid-intervals`
+  (Clusterio: `timeshade.pyramid_intervals`) shortens the lag at the cost of disk space
+  (docs/API.md 8).
 - The state holds one record per stored object in memory (about 100 bytes each): about 2.5 MB
   for the test week, about 130 MB for a year of the same map. Tracking the highest stored
   version per tile instead would make it O(tiles).

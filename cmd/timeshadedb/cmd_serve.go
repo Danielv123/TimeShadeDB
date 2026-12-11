@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,7 +52,12 @@ type serverOptions struct {
 	window, commitEvery, terrainGrace, moverGrace, slowLog   time.Duration
 	sourceHold                                               time.Duration
 	noViewer, stdinExit, salvageOverlays, quiet              bool
+	// intervals is the coarse level schedule (--pyramid-intervals), pyramid.Options.Intervals.
+	intervals []core.TimeMs
 }
+
+// defaultPyramidIntervals is pyramid.DefaultIntervals as the --pyramid-intervals default.
+const defaultPyramidIntervals = "15m,1h,8h"
 
 func parseServe(stdout io.Writer, args []string) (*serverOptions, error) {
 	o := &serverOptions{}
@@ -69,6 +75,7 @@ func parseServe(stdout io.Writer, args []string) (*serverOptions, error) {
 	fs.DurationVar(&o.slowLog, "slow-log", 0, "log requests slower than this (0: off)")
 	fs.StringVar(&o.clock, "clock", "wall", "map clock: wall (live capture) or data (the newest ingested recv_ms, for replaying recorded captures)")
 	fs.DurationVar(&o.sourceHold, "source-hold", time.Hour, "how long a source that went quiet (or every source, after a restart) holds the horizon of its maps at its newest data, so its backlog is not late (0: the horizon follows the clock alone)")
+	intervals := fs.String("pyramid-intervals", defaultPyramidIntervals, "minimum spacing of stored coarse versions, comma-separated: z-1, z-2, ...; the last one repeats for coarser levels, and each must be a multiple of the previous one (shorter ones cost disk space; static exports show them, since they have no live coarse tiles)")
 	fs.StringVar(&o.pprof, "pprof", "", "serve net/http/pprof on this separate address")
 	fs.StringVar(&o.webDir, "web-dir", "", "serve the viewer from this directory instead of the embedded bundle")
 	fs.BoolVar(&o.noViewer, "no-viewer", false, "do not serve the viewer")
@@ -99,6 +106,11 @@ func parseServe(stdout io.Writer, args []string) (*serverOptions, error) {
 	if o.sourceHold < 0 {
 		return nil, fmt.Errorf("serve: bad --source-hold %v", o.sourceHold)
 	}
+	iv, err := parsePyramidIntervals(*intervals)
+	if err != nil {
+		return nil, fmt.Errorf("serve: bad --pyramid-intervals %q: %w", *intervals, err)
+	}
+	o.intervals = iv
 	if o.clock != "wall" && o.clock != "data" {
 		return nil, fmt.Errorf("serve: bad --clock %q (wall or data)", o.clock)
 	}
@@ -122,6 +134,28 @@ func parseServe(stdout io.Writer, args []string) (*serverOptions, error) {
 		return nil, errors.New("serve: --ingest-token is required when listening on anything but loopback")
 	}
 	return o, nil
+}
+
+// parsePyramidIntervals parses --pyramid-intervals: Go durations, comma-separated, each a
+// positive whole number of milliseconds and a multiple of the one before (as
+// pyramid.New requires).
+func parsePyramidIntervals(s string) ([]core.TimeMs, error) {
+	var out []core.TimeMs
+	for i, f := range strings.Split(s, ",") {
+		d, err := time.ParseDuration(strings.TrimSpace(f))
+		if err != nil {
+			return nil, err
+		}
+		if d <= 0 || d%time.Millisecond != 0 {
+			return nil, fmt.Errorf("%v is not a positive whole number of milliseconds", d)
+		}
+		iv := core.TimeMs(d.Milliseconds())
+		if i > 0 && iv%out[i-1] != 0 {
+			return nil, fmt.Errorf("%v is not a multiple of the level before", d)
+		}
+		out = append(out, iv)
+	}
+	return out, nil
 }
 
 func isLoopback(host string) bool {
@@ -204,7 +238,7 @@ func openServer(ctx context.Context, o *serverOptions, logf func(string, ...any)
 	// 34 MiB of tables for the life of the server, and the coarse tiles a live server
 	// builds come out only about 4% larger (imports keep the best level).
 	pyr, err := pyramid.New(ctx, ter, ter.SeriesStore(), pyramid.Options{CacheBytes: o.memBudget / 16, Lazy: true,
-		ZstdLevel: zstd.SpeedBetterCompression})
+		ZstdLevel: zstd.SpeedBetterCompression, Intervals: o.intervals})
 	if err != nil {
 		return fail(fmt.Errorf("pyramid: %w", err))
 	}

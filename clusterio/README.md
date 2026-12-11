@@ -61,10 +61,11 @@ The binary must embed a viewer built with relative asset URLs, as
 | `timeshade.binary_path` | unset | The timeshadedb executable. Unset: `TIMESHADEDB_BINARY`, then the platform package, then `bin/` |
 | `timeshade.database_directory` | `<controller database>/timeshade` | Where the map is stored |
 | `timeshade.mem_budget_mb` | 256 | `serve --mem-budget` |
+| `timeshade.pyramid_intervals` | unset (`15m,1h,8h`) | `serve --pyramid-intervals`: how often the zoomed-out levels store a version, for z-1, z-2, ... (the last one repeats). The map page is current at every level anyway; a static export (`timeshadedb publish`) shows the zoomed-out levels as of their last version. Shorter intervals cost disk space |
 | `timeshade.queue_mb` | 64 | Capture data kept in memory while the sidecar is down or slow. Past it the queue continues on disk |
 | `timeshade.queue_disk_mb` | 4096 | Capture data kept on disk past the memory queue (`timeshade-queue/` in the controller's database directory), also across controller restarts. Past it the oldest is dropped |
 
-Changing any of the first three restarts the sidecar.
+Changing any of the first four restarts the sidecar.
 
 ### Instance config
 

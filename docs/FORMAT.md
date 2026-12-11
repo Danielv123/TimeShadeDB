@@ -85,9 +85,10 @@ The full rules are on `core.TerrainStore`. In short:
    update of each chunk. Live content has no version; it is served without caching.
 
 Coarse levels (z < 0) have their own versions per coarse tile: each record the pyramid
-writes is the next version. Recommended schedule (tunable): write a version of a coarse
-tile when a descendant changed, at most once per aligned interval of 15 min (z -1), 60 min
-(z -2) or 8 h (z <= -3), and always keep the latest state reachable. The reference oracle
+writes is the next version. Recommended schedule (tunable, `serve --pyramid-intervals`):
+write a version of a coarse tile when a descendant changed, at most once per aligned
+interval of 15 min (z -1), 60 min (z -2) or 8 h (z <= -3), and always keep the latest
+state reachable. The reference oracle
 (`memstore.Pyramid`) writes a version at every change. Shorter intervals cost disk space,
 and the live latest (below) keeps every level current between versions.
 

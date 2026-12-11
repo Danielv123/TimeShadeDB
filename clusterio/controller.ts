@@ -26,7 +26,9 @@ export const CONTROLLER_SRC = "clusterio:controller";
 /** How often the maps are checked for changes; every 10 minutes they are sent whether changed or not. */
 export const MAPS_EVERY_MS = 30_000;
 const MAPS_RESEND_MS = 10 * 60_000;
-const RESTART_FIELDS = new Set(["timeshade.binary_path", "timeshade.database_directory", "timeshade.mem_budget_mb"]);
+const RESTART_FIELDS = new Set([
+	"timeshade.binary_path", "timeshade.database_directory", "timeshade.mem_budget_mb", "timeshade.pyramid_intervals",
+]);
 
 export type ControllerOptions = {
 	/** Run this instead of the timeshadedb binary (tests): the command and the arguments before "serve". */
@@ -70,11 +72,13 @@ export default async function loadControllerPlugin(context: ControllerPluginCont
 			command = found.path;
 		}
 		const mem = Math.round(controller.config.get("timeshade.mem_budget_mb") * 1024 * 1024);
+		const intervals = controller.config.get("timeshade.pyramid_intervals");
 		return {
 			command,
 			args: [
 				...prefix, "serve", "--db", dbDir(), "--listen", "127.0.0.1:0", "--ingest-token", ingestToken,
-				"--read-token", readToken, "--mem-budget", String(mem), "--exit-on-stdin-close", ...(options.extraArgs ?? []),
+				"--read-token", readToken, "--mem-budget", String(mem), "--exit-on-stdin-close",
+				...(intervals ? ["--pyramid-intervals", intervals] : []), ...(options.extraArgs ?? []),
 			],
 		};
 	};

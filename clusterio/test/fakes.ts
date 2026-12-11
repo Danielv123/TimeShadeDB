@@ -160,6 +160,7 @@ export async function fakeControllerContext(fields: Record<string, unknown> = {}
 		"timeshade.binary_path": null,
 		"timeshade.database_directory": null,
 		"timeshade.mem_budget_mb": 64,
+		"timeshade.pyramid_intervals": null,
 		"timeshade.queue_mb": 64,
 		"timeshade.queue_disk_mb": 4096,
 		"controller.default_mod_pack_id": null,

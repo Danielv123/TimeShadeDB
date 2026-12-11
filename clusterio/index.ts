@@ -6,6 +6,7 @@ declare module "@clusterio/lib" {
 		"timeshade.binary_path": string | null;
 		"timeshade.database_directory": string | null;
 		"timeshade.mem_budget_mb": number;
+		"timeshade.pyramid_intervals": string | null;
 		"timeshade.queue_mb": number;
 		"timeshade.queue_disk_mb": number;
 	}
@@ -17,6 +18,9 @@ declare module "@clusterio/lib" {
 		"timeshade.view": never;
 	}
 }
+
+/** The shape of serve --pyramid-intervals: Go durations separated by commas (serve checks the rest). */
+const PYRAMID_INTERVALS = /^\s*(\d+(\.\d+)?(ms|s|m|h))+\s*(,\s*(\d+(\.\d+)?(ms|s|m|h))+\s*)*$/;
 
 export const plugin: lib.PluginDeclaration = {
 	// The save-patch module in module/ must have the plugin's name (docs/writing-plugins.md).
@@ -51,6 +55,21 @@ export const plugin: lib.PluginDeclaration = {
 			validator: (value: number) => {
 				if (!(value >= 32)) {
 					throw new Error("timeshade.mem_budget_mb must be at least 32");
+				}
+			},
+		},
+		"timeshade.pyramid_intervals": {
+			title: "Zoomed-out update intervals",
+			description: "How often the zoomed-out levels store a new version (serve --pyramid-intervals): durations " +
+				"for z-1, z-2, ... separated by commas, the last one repeating, each a multiple of the one before, e.g. " +
+				"\"5m,15m,1h\". The live map shows changes at every level at once; a static export (publish) shows the " +
+				"zoomed-out levels only as of their last version. Shorter intervals cost disk space. Unset: 15m,1h,8h. A " +
+				"change restarts the map server.",
+			type: "string",
+			optional: true,
+			validator: (value: string | null) => {
+				if (value && !PYRAMID_INTERVALS.test(value)) {
+					throw new Error("timeshade.pyramid_intervals must be durations separated by commas, e.g. 5m,15m,1h");
 				}
 			},
 		},

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 
 	"timeshadedb/internal/core"
 	"timeshadedb/internal/import/minimap/minimaptest"
+	"timeshadedb/internal/pyramid"
 )
 
 func TestServeFlags(t *testing.T) {
@@ -31,6 +33,10 @@ func TestServeFlags(t *testing.T) {
 		{[]string{"--db", "x", "--listen", "nope"}, "bad --listen"},
 		{[]string{"--db", "x", "--mem-budget", "1000"}, "--mem-budget"},
 		{[]string{"--db", "x", "extra"}, "unexpected arguments"},
+		{[]string{"--db", "x", "--pyramid-intervals", "5m,7m"}, "not a multiple"},
+		{[]string{"--db", "x", "--pyramid-intervals", "0s"}, "not a positive"},
+		{[]string{"--db", "x", "--pyramid-intervals", "1500us"}, "not a positive whole"},
+		{[]string{"--db", "x", "--pyramid-intervals", "5m,"}, "bad --pyramid-intervals"},
 	} {
 		_, err := parseServe(io.Discard, tc.args)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -42,6 +48,85 @@ func TestServeFlags(t *testing.T) {
 	}
 	if o, err := parseServe(io.Discard, []string{"--db", "x", "--listen", "[::1]:0"}); err != nil || o == nil {
 		t.Fatalf("loopback v6: %v", err)
+	}
+	// The default schedule is the pyramid's own.
+	if o, err := parseServe(io.Discard, []string{"--db", "x"}); err != nil || !slices.Equal(o.intervals, pyramid.DefaultIntervals) {
+		t.Fatalf("default intervals %v (%v), want %v", o.intervals, err, pyramid.DefaultIntervals)
+	}
+	if o, err := parseServe(io.Discard, []string{"--db", "x", "--pyramid-intervals", "5m, 15m,1h"}); err != nil ||
+		!slices.Equal(o.intervals, []core.TimeMs{5 * core.Minute, 15 * core.Minute, 60 * core.Minute}) {
+		t.Fatalf("intervals %v (%v)", o, err)
+	}
+}
+
+// TestServePyramidIntervals: --pyramid-intervals sets how often a live server stores
+// coarse versions. One chunk changes every minute for ten minutes, inside one 15-minute
+// slot, and each minute is committed before the next arrives (as on a live server). z-1
+// gets one version on the default schedule (the first, built at once) and one per minute
+// with 1m.
+func TestServePyramidIntervals(t *testing.T) {
+	day := time.Now().Add(-30*24*time.Hour).UnixMilli() / int64(core.Day) * int64(core.Day)
+	start := day + 3*int64(core.Hour) + int64(core.Minute)
+	date := time.UnixMilli(day).UTC().Format("2006-01-02")
+	ds := core.DatastoreKey{Map: "m", Surface: "nauvis", Force: "player"}.ID()
+	const minutes = 10
+	points := func(base string, z int) int {
+		t.Helper()
+		var tl core.TimelineResponse
+		getJSON(t, base+"/api/v3/timeline/"+ds+"/"+strconv.Itoa(z)+"/"+date+".json", &tl)
+		if len(tl.Tiles) == 0 {
+			return 0
+		}
+		if len(tl.Tiles) != 1 {
+			t.Fatalf("z%d timeline %+v", z, tl)
+		}
+		return len(tl.Tiles[0].Points)
+	}
+	coarsePoints := func(args ...string) int {
+		t.Helper()
+		db := filepath.Join(t.TempDir(), "db")
+		base, stop := startServe(t, append([]string{"--db", db, "--clock", "data", "--commit-every", "20ms",
+			"--terrain-grace", "1s", "--source-hold", "0"}, args...)...)
+		defer stop()
+		// Envelope i moves the data clock 2 s past minute i, which commits the window of
+		// minute i-1 and builds the coarse levels at its end; the last one carries no change.
+		for i := range minutes + 1 {
+			msgs := []any{}
+			if i < minutes {
+				var px core.ChunkPixels
+				for k := range px {
+					px[k] = uint16(0x1000 + i)
+				}
+				msgs = append(msgs, map[string]any{"type": "chunk", "s": "nauvis", "f": "player", "x": 0, "y": 0, "d": core.EncodeChart(&px)})
+			}
+			b, _ := json.Marshal(map[string]any{"v": 1, "tick": i*3600 + 120, "src": "s", "map": "m",
+				"recv_ms": start + int64(i)*int64(core.Minute) + 2000, "msgs": msgs})
+			resp, err := http.Post(base+"/api/v3/ingest", "application/x-ndjson", bytes.NewReader(append(b, '\n')))
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("ingest %d: status %d", i, resp.StatusCode)
+			}
+			// The commit that makes z0 version i visible builds the coarse levels before
+			// the next commit can move the horizon again.
+			for deadline := time.Now().Add(10 * time.Second); points(base, 0) < i; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("minute %d: z0 has %d versions", i, points(base, 0))
+				}
+			}
+		}
+		// The last commit's coarse build may still be running; give it a few periods.
+		time.Sleep(200 * time.Millisecond)
+		return points(base, -1)
+	}
+	if n := coarsePoints(); n != 1 {
+		t.Errorf("default schedule: %d z-1 versions, want 1", n)
+	}
+	if n := coarsePoints("--pyramid-intervals", "1m"); n != minutes {
+		t.Errorf("--pyramid-intervals 1m: %d z-1 versions, want %d (one per minute)", n, minutes)
 	}
 }
 

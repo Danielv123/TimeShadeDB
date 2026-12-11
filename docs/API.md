@@ -376,6 +376,14 @@ live events, ingest, `/metrics`, `/healthz` and the embedded viewer at `/`. It p
   far behind the clock windows close;
 - `--source-hold` (1 h): how long a quiet source holds its maps' horizon at its newest
   data (section 5, "Horizon"; 0 turns it off);
+- `--pyramid-intervals` (`15m,1h,8h`): the minimum spacing of stored coarse versions,
+  durations for z-1, z-2, ... separated by commas, the last one repeating for the coarser
+  levels, each a multiple of the one before (FORMAT.md 4). The live server shows every
+  level current through the coarse live latest whatever the schedule, but a static export
+  has no live tiles, so its zoomed-out levels are as old as their last version. Shorter
+  intervals cost disk space: `5m,15m,1h` stored more than the disk target
+  (`bench/targets.json`) allows on the test map. A change applies from the next build;
+  versions already stored stay;
 - `--web-dir <dir>` (serve a viewer build from disk) or `--no-viewer`;
 - `--pprof <addr>`, `--slow-log <duration>`, `--quiet`;
 - `--salvage-overlays`: open an overlay log damaged before its end, keeping it aside;

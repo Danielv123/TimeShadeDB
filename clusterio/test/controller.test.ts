@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as path from "node:path";
 import * as lib from "@clusterio/lib";
 import loadControllerPlugin from "../controller.js";
+import { plugin } from "../index.js";
 import { EnvelopesEvent, EnvelopesRequest, ViewTokenRequest } from "../messages.js";
 import { fakeControllerContext, fakeUser, until } from "./fakes.js";
 
@@ -33,6 +34,8 @@ test("the sidecar runs serve on a random loopback port with random tokens, the d
 		assert.match(arg("--read-token"), /^[0-9a-f]{48}$/);
 		assert.notEqual(arg("--ingest-token"), arg("--read-token"));
 		assert.ok(args.includes("--exit-on-stdin-close"));
+		// Unset: the server's own schedule.
+		assert.ok(!args.includes("--pyramid-intervals"));
 	} finally {
 		await c.call("shutdown");
 		await c.web.close();
@@ -146,6 +149,13 @@ test("a config change restarts the sidecar with the new database; a missing bina
 		assert.notEqual(next, url);
 		const { args } = await received();
 		assert.equal(args[args.indexOf("--db") + 1], other);
+
+		// The zoomed-out schedule is a serve flag too.
+		c.controller.config.set("timeshade.pyramid_intervals", "5m,15m,1h");
+		await c.call("controllerConfigFieldChanged", "timeshade.pyramid_intervals", "5m,15m,1h", null);
+		await plugin.sidecar.ready(10_000);
+		const after = (await received()).args;
+		assert.equal(after[after.indexOf("--pyramid-intervals") + 1], "5m,15m,1h");
 	} finally {
 		await c.call("shutdown");
 		await c.web.close();
@@ -161,6 +171,16 @@ test("a config change restarts the sidecar with the new database; a missing bina
 	} finally {
 		await d.call("shutdown");
 		await d.web.close();
+	}
+});
+
+test("timeshade.pyramid_intervals takes unset or durations separated by commas", () => {
+	const validate = plugin.controllerConfigFields!["timeshade.pyramid_intervals"].validator as (value: string | null) => void;
+	for (const ok of [null, "", "15m,1h,8h", "5m, 15m ,1h", "1h30m"]) {
+		validate(ok);
+	}
+	for (const bad of ["abc", "5m,", ",5m", "5"]) {
+		assert.throws(() => validate(bad), /durations separated by commas/, bad);
 	}
 });
 
