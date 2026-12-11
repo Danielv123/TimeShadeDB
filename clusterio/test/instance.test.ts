@@ -136,6 +136,34 @@ test("a caught_up envelope for each map without envelopes for HEARTBEAT_MS, busy
 		assert.equal(envs.filter((e: any) => e.map === "gw-w1" && !e.caught_up).length, 2 * HEARTBEAT_MS / BATCH_MS);
 	}));
 
+test("overlays alone do not put off a map's caught_up (the server holds no horizon for them); a resync's end does",
+	() => withTimers(async () => {
+		const f = fakeInstanceContext(8, { "gridworld.tile": tile });
+		await loadInstancePlugin(f.context);
+		await f.ipc({ v: 1, tick: 40, msgs: [{ type: "chunk", s: tile.surface, f: "player", x: 0, y: 0, d: "eJzt" }] });
+		await tick(BATCH_MS);
+		// A display panel on the tile changes every second (PANEL_RATE allows 2 a second), tags and a recipe too.
+		const before = f.sent.length;
+		for (let i = 0; i < 3 * HEARTBEAT_MS / BATCH_MS; i++) {
+			const msgs = [{ type: "panel", s: tile.surface, f: "player", x: 1, y: 2, text: String(i) }];
+			if (i === 3) {
+				msgs.push({ type: "tag", s: tile.surface, f: "player", n: 1 } as any, { type: "recipe", s: tile.surface, f: "player", x: 3, y: 4 } as any);
+			}
+			await f.ipc({ v: 1, tick: 100 + 60 * i, msgs });
+			await tick(BATCH_MS);
+		}
+		const envs = f.sent.slice(before).flatMap((e: any) => e.envelopes).filter((e: any) => e.map === "gw-w1");
+		assert.equal(envs.filter((e: any) => !e.caught_up).length, 3 * HEARTBEAT_MS / BATCH_MS, "every panel change is sent");
+		assert.equal(envs.filter((e: any) => e.caught_up).length, 3, "caught_up every HEARTBEAT_MS all the same");
+		// A resync's end holds the horizon (ingest raises the source's time to it), like data.
+		const n = f.sent.length;
+		for (let i = 0; i < HEARTBEAT_MS / BATCH_MS; i++) {
+			await f.ipc({ v: 1, tick: 2000 + i, msgs: [{ type: "resynced", trace: "t.1", counts: {} }] });
+			await tick(BATCH_MS);
+		}
+		assert.equal(f.sent.slice(n).flatMap((e: any) => e.envelopes).filter((e: any) => e.caught_up).length, 0);
+	}));
+
 test("the exit sends what waits as events (the link routes no responses any more), then ended envelopes", () => withTimers(async () => {
 	const f = fakeInstanceContext(5);
 	await loadInstancePlugin(f.context);

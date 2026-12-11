@@ -133,8 +133,9 @@ backlog lands where it belongs ([docs/API.md](../docs/API.md) 5, "Horizon"). A c
 crash (not a stop) loses the acknowledged lines it had not yet handed to the map server or
 written to disk.
 
-An instance sends a `caught_up` envelope for each of its maps that had no envelope for 5 s,
-also while its other map is busy, and `ended` ones when it stops. The map server then holds a
+An instance sends a `caught_up` envelope for each of its maps that had no chunk update,
+mover sample or resync end for 5 s, also while its other map is busy or the map gets display
+panel, tag or recipe changes, and `ended` ones when it stops. The map server then holds a
 map's horizon back only for an instance that still has data of that map to send (PROTOCOL.md
 1).
 
