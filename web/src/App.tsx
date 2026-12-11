@@ -364,8 +364,9 @@ export function App({ boot }: { boot: Promise<Boot> }) {
         {/* Live counts as playing: pausing it holds the moment shown, and playing on from a past time is a timelapse
             that turns live again when it catches up. */}
         <button
-          className="playButton"
+          className={`playButton${state?.buffering ? " buffering" : ""}`}
           type="button"
+          title={state?.buffering ? "Waiting for the map to load" : undefined}
           onClick={() => (state?.live ? v?.setTime(v.displayTime()) : state?.playing ? v?.pause() : v?.play())}
           disabled={!state?.datastore}
           aria-label={state?.live ? "Pause" : state?.playing ? "Pause timelapse" : "Play timelapse"}
