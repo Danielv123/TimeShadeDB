@@ -148,6 +148,8 @@ export class TerrainEngine {
   private readonly ahead = new Map<string, { to: number; t: number; buffer: ArrayBuffer }>();
   private aheadBytes = 0;
   private readonly aheadBudget: number;
+  /** Look-ahead delta keys dropped over the budget: not fetched again until room frees up. */
+  private readonly aheadDropped = new Set<string>();
   /** Request keys planAhead started (a later version loading early does not hold up the current one). */
   private readonly aheadKeys = new Set<string>();
   private gen = 0;
@@ -975,6 +977,16 @@ export class TerrainEngine {
     }
     const target = this.target;
     const stepMs = this.aheadMs / AHEAD_SAMPLES;
+    // Bodies due half a look-ahead span ago are behind playback, which holds much closer to
+    // what is loaded (it moved on, or seeked forward): drop them, or they keep taking the
+    // room of the ones due next.
+    for (const [k, e] of this.ahead) {
+      if (e.t < target - this.aheadMs / 2) {
+        this.ahead.delete(k);
+        this.aheadBytes -= e.buffer.byteLength;
+        this.aheadDropped.clear();
+      }
+    }
     const span = this.deltaSpan();
     const chain = Number.isFinite(span) && span <= 1;
     const gen = this.gen;
@@ -1052,6 +1064,9 @@ export class TerrainEngine {
       if (i >= slots) {
         break;
       }
+      if (this.aheadDropped.has(j.key)) {
+        break;
+      }
       if (j.run === null || this.scheduler.isRunning(j.key)) {
         continue;
       }
@@ -1093,8 +1108,8 @@ export class TerrainEngine {
       }
       this.ahead.set(k, { to: b, t, buffer });
       this.aheadBytes += buffer.byteLength;
-      // Over the budget (the size guess was low): drop the bodies due last, which planAhead
-      // then leaves until playback gets nearer, rather than the ones due first.
+      // Over the budget (the size guess was low): drop the bodies due last rather than the
+      // ones due first. planAhead leaves them until one is used and makes room.
       while (this.aheadBytes > this.aheadBudget) {
         let last: string | null = null;
         let lastT = -Infinity;
@@ -1107,6 +1122,7 @@ export class TerrainEngine {
         const e = this.ahead.get(last!)!;
         this.ahead.delete(last!);
         this.aheadBytes -= e.buffer.byteLength;
+        this.aheadDropped.add(`ahead:${last}-${e.to}`);
       }
       this.failed.delete(key);
     } catch (err) {
@@ -1146,12 +1162,14 @@ export class TerrainEngine {
     }
     this.ahead.delete(k);
     this.aheadBytes -= e.buffer.byteLength;
+    this.aheadDropped.clear();
     return e.buffer;
   }
 
   private clearAhead(): void {
     this.ahead.clear();
     this.aheadBytes = 0;
+    this.aheadDropped.clear();
   }
 
   private async fetchBody(kind: "tile" | "delta" | "palette", url: (s: UrlSource) => string, direct: () => Promise<ArrayBuffer>, signal: AbortSignal, live = false): Promise<{ buffer: ArrayBuffer; ms: number; rgba?: Uint8ClampedArray }> {

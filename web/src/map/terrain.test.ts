@@ -656,7 +656,7 @@ test("timelapse loads ahead: delta bodies stay within their budget, soonest firs
   for (let a = 1; a <= 6; a++) {
     budget += (await probe.source.tileDelta(probe.ds.id, 0, 0, a, a + 1, new AbortController().signal)).byteLength;
   }
-  const { engine, catalog, ds, data } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static", { aheadBudget: budget });
+  const { engine, catalog, ds, data, server } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static", { aheadBudget: budget });
   const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
   const step = v[1].t - v[0].t;
   const cam = { x: 0, y: 0, scale: 1 };
@@ -674,6 +674,23 @@ test("timelapse loads ahead: delta bodies stay within their budget, soonest firs
   assert.deepEqual(keys, [...new Set(keys)], "nothing is fetched twice");
   assert.deepEqual(keys, keys.map((_, i) => `ahead:0/0/0@${i + 1}-${i + 2}`), "soonest first");
   assert.equal(engine.stats().inFlight + engine.stats().queued, 0);
+  // Seeking past them: the bodies left behind make room for the ones due next.
+  await settle(engine, cam, vp);
+  engine.setTime(v[39].t);
+  await settle(engine, cam, vp);
+  perf().reset();
+  engine.setTime(v[39].t, true, { aheadMs: 32 * step, leadMs: 4 * step });
+  await spin(engine, cam, 400, vp);
+  const later = events("tile.request").map(e => String(e.detail?.key));
+  assert.ok(later.length > 0, "deltas load ahead after the seek");
+  assert.deepEqual(later, [...new Set(later)], "nothing is fetched twice after the seek");
+  assert.deepEqual(later, later.map((_, i) => `ahead:0/0/0@${i + 40}-${i + 41}`), "soonest first after the seek");
+  assert.equal(engine.stats().inFlight + engine.stats().queued, 0);
+  // ...and they are kept: playback reaching version 43 applies them without fetching anything.
+  server.clearLog();
+  engine.setTime(v[42].t, true, { aheadMs: 0, leadMs: 0 });
+  await settle(engine, cam, vp);
+  assert.deepEqual(server.requests(/\/(tile|tiledelta)\//).map(l => l.path), []);
 });
 
 test("timelapse loads ahead: a look-ahead load in flight is not aborted when sooner work shows up", async () => {
