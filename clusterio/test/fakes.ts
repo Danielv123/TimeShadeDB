@@ -173,7 +173,9 @@ export async function fakeControllerContext(fields: Record<string, unknown> = {}
 	const { hooks, call } = fakeHooks([
 		"instanceConfigFieldChanged", "instanceStatusChanged", "controllerConfigFieldChanged", "modPacksUpdated", "shutdown",
 	]);
-	const app = express();
+	// Typed with the name @types/express re-exports. Inferred, the declaration for this file would have to name
+	// @types/express-serve-static-core, which pnpm does not make resolvable from here (TS2742).
+	const app: express.Express = express();
 	const authSecret = Buffer.from("0123456789abcdef0123456789abcdef");
 	const controller = {
 		config,
