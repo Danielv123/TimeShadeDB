@@ -23,6 +23,7 @@ import {
   type TileRange,
 } from "./camera.ts";
 import { DirectLoader, type TileLoader } from "./loader.ts";
+import type { JobRun } from "./scheduler.ts";
 import { ByteLru } from "./lru.ts";
 import type { DrawCommand, TileRenderer, TileTexture } from "./renderer.ts";
 import { paletteLut } from "./renderer.ts";
@@ -35,6 +36,7 @@ export const PRIO_PALETTE = -1;
 export const PRIO_VISIBLE = 0;
 export const PRIO_RING = 1;
 export const PRIO_PARENT = 2;
+export const PRIO_AHEAD = 3;
 const PRIO_CLASS = 1e7;
 
 /** Defaults. */
@@ -46,6 +48,10 @@ const MAX_ANCESTOR_LEVELS = 8;
 const MAX_DELTA_SPAN = 256;
 /** Static exports: longest chain of consecutive deltas. */
 const MAX_DELTA_CHAIN = 4;
+/** Timelapse look-ahead: versions sampled per tile over the look-ahead span. */
+const AHEAD_SAMPLES = 8;
+/** Bytes of delta bodies fetched ahead that are kept (oldest dropped first). */
+const AHEAD_BUDGET = 8 * 1024 * 1024;
 
 export interface TerrainOptions {
   source: DataSource;
@@ -71,6 +77,15 @@ export interface FrameResult {
   full: number;
   /** Version answers still loading. */
   unresolved: number;
+  /** The time the frame was computed for ("latest" in live mode). */
+  time: TimeMs | "latest";
+  /**
+   * History only (Infinity for latest): the time up to which every visible tile shows the
+   * right data, given what is loaded. Before it the drawn terrain is exactly right; past it
+   * some tile shows data that has changed since (or nothing yet). A timelapse does not run
+   * ahead of it by more than a little (MapView: buffering).
+   */
+  readyUntil: number;
 }
 
 interface TexRec {
@@ -118,6 +133,18 @@ export class TerrainEngine {
   private view: ViewVersions | null = null;
   private target: TimeMs | "latest" = "latest";
   private playing = false;
+  /** Timelapse: how far past the target to load ahead (map ms; 0 when not playing). */
+  private aheadMs = 0;
+  /** Timelapse: how far behind the target the drawn terrain may be (map ms; see leaveToAhead). */
+  private leadMs = 0;
+  /**
+   * Timelapse: delta bodies fetched ahead, by `${tile}@${from}`. They are applied only when
+   * playback reaches their version (applying one early would patch the texture on screen).
+   */
+  private readonly ahead = new Map<string, { to: number; buffer: ArrayBuffer }>();
+  private aheadBytes = 0;
+  /** Request keys planAhead started (a later version loading early does not hold up the current one). */
+  private readonly aheadKeys = new Set<string>();
   private gen = 0;
 
   private palettePromise: Promise<void> | null = null;
@@ -207,6 +234,7 @@ export class TerrainEngine {
     this.lastDrawn.clear();
     this.missing.clear();
     this.failed.clear();
+    this.clearAhead();
     this.renderer.resetPalette();
     this.loader.setLut(null);
     this.paletteAbort.abort();
@@ -250,13 +278,17 @@ export class TerrainEngine {
   /**
    * Sets the displayed time. "latest" follows live data (live tiles on the server). While
    * `playing` (timelapse), a tile keeps its in-flight load instead of restarting it on every
-   * step, and loaded textures move forward with deltas.
+   * step, and loaded textures move forward with deltas. While playing, what the next
+   * `aheadMs` of map time shows loads ahead at low priority (planAhead), and a tile whose
+   * drawn version is less than `leadMs` behind leaves its due version to that.
    */
-  setTime(t: TimeMs | "latest", playing = false): void {
+  setTime(t: TimeMs | "latest", playing = false, ahead: { aheadMs: number; leadMs: number } = { aheadMs: 0, leadMs: 0 }): void {
     const changed = t !== this.target;
     const modeChanged = (t === "latest") !== (this.target === "latest");
     this.target = t;
     this.playing = playing;
+    this.aheadMs = playing && t !== "latest" ? Math.max(0, ahead.aheadMs) : 0;
+    this.leadMs = Math.max(0, ahead.leadMs);
     if (modeChanged) {
       this.makeResolver();
     } else {
@@ -305,6 +337,7 @@ export class TerrainEngine {
     this.scheduler.clear();
     this.disposeResolvers();
     this.textures.clear();
+    this.clearAhead();
     this.syncTextureBytes();
     this.loader.dispose();
   }
@@ -383,7 +416,7 @@ export class TerrainEngine {
     const resolver = this.resolver;
     const draws: DrawCommand[] = [];
     if (!ds || !resolver) {
-      const r = { z: 0, draws, visible: 0, covered: 0, full: 0, unresolved: 0 };
+      const r = { z: 0, draws, visible: 0, covered: 0, full: 0, unresolved: 0, time: this.target, readyUntil: Infinity };
       this.lastFrame = r;
       return r;
     }
@@ -431,7 +464,7 @@ export class TerrainEngine {
       // Timelapse: keep the in-flight load of each tile near the view (any version) instead
       // of restarting it at every step; the next step continues from it with a delta.
       for (const key of this.requestMeta.keys()) {
-        if (this.scheduler.isRunning(key)) {
+        if (this.scheduler.isRunning(key) && !this.aheadKeys.has(key)) {
           const tk = key.slice(0, key.indexOf("@"));
           const [kz, kx, ky] = tk.split("/").map(Number);
           if ((kz === z && rangeContains(ring, kx, ky)) || (kz === parentLevel && rangeContains(parent, kx, ky))) {
@@ -452,6 +485,11 @@ export class TerrainEngine {
       return cls * PRIO_CLASS + Math.round((dx * dx + dy * dy) * 1000);
     };
 
+    /**
+     * Visible tiles and the version the look-ahead builds on: the one due at the target (shown
+     * or loading), or the older one left on screen (leaveToAhead); 0 for no data.
+     */
+    const aheadTiles: [number, number, number][] = [];
     const ancestorDraws: DrawCommand[] = [];
     const childDraws: DrawCommand[] = [];
     const ownDraws: DrawCommand[] = [];
@@ -460,6 +498,14 @@ export class TerrainEngine {
     let full = 0;
     let unresolved = 0;
     const tNow = this.now();
+    // Buffering: when the data each visible tile shows stops being right.
+    const timeline = this.target !== "latest" && resolver === this.timeline ? this.timeline : null;
+    let readyUntil = Infinity;
+    const shows = (x: number, y: number, version: number): void => {
+      if (timeline) {
+        readyUntil = Math.min(readyUntil, timeline.changeAfter(z, x, y, version) ?? -Infinity);
+      }
+    };
 
     const rectFor = (tz: number, x: number, y: number): [number, number, number, number] => {
       const r = tileWorldRect(tz, x, y);
@@ -479,6 +525,8 @@ export class TerrainEngine {
             // No data at this time: nothing to draw, and nothing missing.
             covered++;
             full++;
+            shows(x, y, 0);
+            aheadTiles.push([x, y, 0]);
             continue;
           }
           let want: Want | null = null;
@@ -488,12 +536,16 @@ export class TerrainEngine {
           let missingNow = false;
           if (ans === undefined) {
             unresolved++;
+            readyUntil = -Infinity;
           } else {
             want = wantFor(z, x, y, ans);
             if (this.isMissing(want.key, tNow)) {
               missingNow = true;
               covered++;
               full++;
+              if (want.version !== null) {
+                aheadTiles.push([x, y, want.version]);
+              }
             } else {
               const own = this.textures.get(want.key);
               if (own) {
@@ -509,13 +561,27 @@ export class TerrainEngine {
                 }
                 covered++;
                 full++;
+                if (want.version !== null) {
+                  shows(x, y, want.version);
+                  aheadTiles.push([x, y, want.version]);
+                }
                 continue;
               }
-              this.requestTile(want, z, x, y, prioOf(PRIO_VISIBLE, z, x, y), wanted, busyTiles, tNow);
+              const waitFor = this.leaveToAhead(z, x, y, want);
+              if (waitFor < 0) {
+                this.requestTile(want, z, x, y, prioOf(PRIO_VISIBLE, z, x, y), wanted, busyTiles, tNow);
+              }
+              if (want.version !== null) {
+                aheadTiles.push([x, y, waitFor < 0 ? want.version : waitFor]);
+              }
             }
           }
           // Fallbacks, best first: an older version of this tile, then ancestors, then children.
-          const stale = this.staleFor(tk);
+          const stale = this.staleFor(tk, want?.version ?? null);
+          // A tile whose load fails (retrying) or 404s does not hold a timelapse up.
+          if (want && !missingNow && !this.failed.has(want.key)) {
+            shows(x, y, stale?.version ?? 0);
+          }
           if (stale) {
             this.textures.pin(`${tk}@${stale.ver}`);
             ownDraws.push({ tex: stale.tex, sx: 0, sy: 0, sw: 512, sh: 512, dx, dy, dw, dh });
@@ -583,6 +649,8 @@ export class TerrainEngine {
       }
     }
 
+    this.planAhead(z, aheadTiles, wanted, tNow);
+
     // A load whose texture is already in place may not have settled yet (its promise resolves
     // after the redraw it triggered); it is finishing, not leaving the view.
     for (const key of this.requestMeta.keys()) {
@@ -594,6 +662,7 @@ export class TerrainEngine {
     for (const k of this.requestMeta.keys()) {
       if (!this.scheduler.has(k)) {
         this.requestMeta.delete(k);
+        this.aheadKeys.delete(k);
       }
     }
     this.scheduler.pump();
@@ -606,7 +675,7 @@ export class TerrainEngine {
     }
 
     draws.push(...ancestorDraws, ...childDraws, ...ownDraws);
-    const result: FrameResult = { z, draws, visible, covered, full, unresolved };
+    const result: FrameResult = { z, draws, visible, covered, full, unresolved, time: this.target, readyUntil };
     this.lastFrame = result;
     if (scheduleOnly) {
       return result;
@@ -645,11 +714,31 @@ export class TerrainEngine {
     }
   }
 
-  /** The most recently drawn loaded version of a tile, else any loaded version. */
-  private staleFor(tk: string): TexRec | null {
+  /**
+   * A loaded version of a tile to draw while `want` (a committed version) loads: the newest one
+   * at or before it. Failing that (or with no committed version wanted: unresolved, live), the
+   * most recently drawn loaded version, else the newest, except during a timelapse, where a
+   * version from the future of the displayed time is never drawn: a page opened at the end and
+   * played from the start would otherwise show the end state until each tile catches up, and
+   * during a timelapse a load usually lands after the time has moved past it, so the tile's
+   * last exactly drawn version stays the end state.
+   */
+  private staleFor(tk: string, want: number | null): TexRec | null {
     const set = this.byTile.get(tk);
     if (!set || set.size === 0) {
       return null;
+    }
+    if (want !== null) {
+      let past: TexRec | null = null;
+      for (const ver of set) {
+        const rec = this.textures.peek(`${tk}@${ver}`);
+        if (rec && rec.version !== null && rec.version <= want && (!past || rec.version > past.version!)) {
+          past = rec;
+        }
+      }
+      if (past || this.playing) {
+        return past;
+      }
     }
     const last = this.lastDrawn.get(tk);
     if (last && set.has(last)) {
@@ -665,7 +754,7 @@ export class TerrainEngine {
     return best;
   }
 
-  /** The texture for tile (z, x, y) at its wanted version if loaded, else any loaded version. */
+  /** The texture for tile (z, x, y) at its wanted version if loaded, else a stand-in (staleFor). */
   private bestTexture(z: number, x: number, y: number): TexRec | null {
     const tk = tileKey(z, x, y);
     const set = this.byTile.get(tk);
@@ -673,14 +762,19 @@ export class TerrainEngine {
       return null;
     }
     const ans = this.resolver?.get(z, x, y);
+    if (ans === null && this.playing) {
+      // No data yet at the displayed time: whatever is loaded is from its future.
+      return null;
+    }
     if (ans) {
       const w = wantFor(z, x, y, ans);
       const rec = this.textures.peek(w.key);
       if (rec) {
         return rec;
       }
+      return this.staleFor(tk, w.version);
     }
-    return this.staleFor(tk);
+    return this.staleFor(tk, null);
   }
 
   private isMissing(key: string, tNow: number): boolean {
@@ -724,6 +818,8 @@ export class TerrainEngine {
       return;
     }
     wanted.add(want.key);
+    // Loading ahead already (planAhead): it is the current version's load now.
+    this.aheadKeys.delete(want.key);
     if (!this.scheduler.has(want.key)) {
       this.requestMeta.set(want.key, { z });
     }
@@ -770,24 +866,241 @@ export class TerrainEngine {
     }
   }
 
-  /** The newest loaded committed version of a tile below `version`, if a delta can bridge it. */
+  /**
+   * The newest loaded committed version of a tile below `version`, if deltas can bridge it:
+   * within MAX_DELTA_SPAN versions (server) or MAX_DELTA_CHAIN requests (static exports), not
+   * counting deltas already fetched ahead.
+   */
   private deltaBase(tk: string, version: number): TexRec | null {
     const set = this.byTile.get(tk);
     if (!set) {
       return null;
     }
-    const span = isUrlSource(this.source) ? this.source.deltaSpan : Number.POSITIVE_INFINITY;
-    const limit = Number.isFinite(span) && span <= 1 ? MAX_DELTA_CHAIN : MAX_DELTA_SPAN;
+    const span = this.deltaSpan();
+    const chain = Number.isFinite(span) && span <= 1;
     let best: TexRec | null = null;
     for (const ver of set) {
       const rec = this.textures.peek(`${tk}@${ver}`);
-      if (rec && rec.version !== null && rec.version > 0 && rec.version < version && version - rec.version <= limit) {
-        if (!best || rec.version! > best.version!) {
-          best = rec;
-        }
+      if (!rec || rec.version === null || rec.version <= 0 || rec.version >= version || (best && rec.version <= best.version!)) {
+        continue;
+      }
+      const ok = chain
+        ? this.deltaSteps(tk, rec.version, version, span).filter(st => !st.buffered).length <= MAX_DELTA_CHAIN
+        : version - rec.version <= MAX_DELTA_SPAN || this.deltaSteps(tk, rec.version, version, span).every(st => st.buffered);
+      if (ok) {
+        best = rec;
       }
     }
     return best;
+  }
+
+  private deltaSpan(): number {
+    return isUrlSource(this.source) ? this.source.deltaSpan : Number.POSITIVE_INFINITY;
+  }
+
+  /**
+   * The deltas that move a tile from version `from` to `to`: those fetched ahead where they
+   * chain, else spans of at most `span` versions.
+   */
+  private deltaSteps(tk: string, from: number, to: number, span: number): { a: number; b: number; buffered: boolean }[] {
+    const steps: { a: number; b: number; buffered: boolean }[] = [];
+    for (let v = from; v < to; ) {
+      const ahead = this.ahead.get(`${tk}@${v}`);
+      const buffered = !!ahead && ahead.to <= to;
+      const b = buffered ? ahead!.to : span >= to - v ? to : v + span;
+      steps.push({ a: v, b, buffered });
+      v = b;
+    }
+    return steps;
+  }
+
+  /**
+   * Timelapse: whether a tile's due version can be left to the look-ahead (planAhead) instead
+   * of loading now: an older loaded version is on screen that was right less than `leadMs`
+   * ago, and no short delta chain reaches the due version (it would be a full tile). With
+   * versions changing faster than loads finish, chasing every due version with full tiles
+   * would keep a request per tile busy with versions that are stale on arrival; the
+   * look-ahead's samples show the tile at most a sample step behind instead. Returns the
+   * version left on screen, or -1 to load the due version now.
+   */
+  private leaveToAhead(z: number, x: number, y: number, want: Want): number {
+    const timeline = this.timeline;
+    if (!this.playing || this.aheadMs <= 0 || !timeline || this.resolver !== timeline || this.target === "latest" || want.version === null) {
+      return -1;
+    }
+    const tk = tileKey(z, x, y);
+    const stale = this.staleFor(tk, want.version);
+    if (!stale || stale.version === null || stale.version >= want.version) {
+      return -1;
+    }
+    if ((timeline.changeAfter(z, x, y, stale.version) ?? -Infinity) < this.target - this.leadMs) {
+      return -1;
+    }
+    if (z === 0 && this.useDeltas && this.deltaBase(tk, want.version)) {
+      return -1;
+    }
+    return stale.version;
+  }
+
+  /**
+   * Timelapse: loads what the visible tiles show over the next `aheadMs` of map time, at the
+   * lowest priority, soonest first, on at most half the request slots. Per tile it takes the
+   * versions due at AHEAD_SAMPLES evenly spaced times (every version when they change slower
+   * than that, so nothing is skipped at low speeds), and loads each as deltas from the
+   * previous one when that takes few requests (bodies kept in `ahead`, applied when playback
+   * gets there), else as a full tile, a separate texture not drawn before its time
+   * (staleFor). The sample times sit on a fixed grid (multiples of the step), so they stay
+   * put as playback moves and what loaded ahead is used.
+   */
+  private planAhead(z: number, tiles: [number, number, number][], wanted: Set<string>, tNow: number): void {
+    const timeline = this.timeline;
+    const ds = this.ds;
+    if (!this.playing || this.aheadMs <= 0 || !timeline || !ds || this.target === "latest" || this.resolver !== timeline) {
+      return;
+    }
+    const target = this.target;
+    const stepMs = this.aheadMs / AHEAD_SAMPLES;
+    const span = this.deltaSpan();
+    const chain = Number.isFinite(span) && span <= 1;
+    const gen = this.gen;
+    const jobs: { key: string; t: number; z: number; run: JobRun }[] = [];
+    const grid = Math.floor(target / stepMs) * stepMs;
+    for (const [x, y, from] of tiles) {
+      const tk = tileKey(z, x, y);
+      let prev = from;
+      // One sample more than AHEAD_SAMPLES: the grid starts at or before the target.
+      for (let k = 1; k <= AHEAD_SAMPLES + 1; k++) {
+        const t = grid + k * stepMs;
+        const v = timeline.versionAt(z, x, y, t);
+        if (v === undefined) {
+          break;
+        }
+        if (v <= prev) {
+          continue;
+        }
+        const w = wantFor(z, x, y, { v });
+        if (this.textures.has(w.key) || this.isMissing(w.key, tNow)) {
+          prev = v;
+          continue;
+        }
+        const steps = z === 0 && this.useDeltas && prev > 0 ? this.deltaSteps(tk, prev, v, span).filter(st => !st.buffered) : null;
+        if (steps && (chain ? steps.length <= MAX_DELTA_CHAIN : v - prev <= MAX_DELTA_SPAN)) {
+          for (const { a, b } of steps) {
+            jobs.push({ key: `ahead:${tk}@${a}-${b}`, t, z, run: signal => this.fetchAhead(ds.id, tk, x, y, a, b, signal, gen) });
+          }
+        } else {
+          jobs.push({ key: w.key, t, z, run: signal => this.loadAheadFull(ds.id, w, z, x, y, signal, gen) });
+        }
+        prev = v;
+      }
+    }
+    jobs.sort((p, q) => p.t - q.t);
+    const slots = Math.max(1, Math.floor(this.scheduler.maxInFlight / 2));
+    // A look-ahead load in flight runs to the end: when a sooner one shows up, aborting it
+    // would waste what it already transferred (on a slow link, most of the bandwidth).
+    let i = 0;
+    for (const key of this.aheadKeys) {
+      if (this.scheduler.isRunning(key)) {
+        wanted.add(key);
+        i++;
+      }
+    }
+    for (const j of jobs) {
+      if (i >= slots) {
+        break;
+      }
+      if (this.scheduler.isRunning(j.key)) {
+        continue;
+      }
+      const f = this.failed.get(j.key);
+      if (f && tNow - f.at < Math.min(30_000, RETRY_BASE_MS * 2 ** f.n)) {
+        continue;
+      }
+      wanted.add(j.key);
+      if (!this.scheduler.has(j.key)) {
+        this.requestMeta.set(j.key, { z: j.z });
+        this.aheadKeys.add(j.key);
+      }
+      this.scheduler.want(j.key, PRIO_AHEAD * PRIO_CLASS + i++, j.run);
+    }
+  }
+
+  /** Timelapse: fetches a delta body ahead of time and keeps it until playback gets there. */
+  private async fetchAhead(dsId: string, tk: string, x: number, y: number, a: number, b: number, signal: AbortSignal, gen: number): Promise<void> {
+    const key = `ahead:${tk}@${a}-${b}`;
+    try {
+      const t0 = this.now();
+      const { buffer, ms } = await this.fetchBody(
+        "delta",
+        s => s.tileDeltaUrl(dsId, x, y, a, b),
+        () => this.source.tileDelta(dsId, x, y, a, b, signal),
+        signal,
+      );
+      if (signal.aborted || gen !== this.gen) {
+        return;
+      }
+      perfCount("tilesLoaded");
+      perfCount("bytesFetched", buffer.byteLength);
+      perfEvent("tile.loaded", { key: `${tk}@${a}-${b}`, bytes: buffer.byteLength, ms: Math.round(ms || this.now() - t0) });
+      const k = `${tk}@${a}`;
+      const old = this.ahead.get(k);
+      if (old) {
+        this.aheadBytes -= old.buffer.byteLength;
+        this.ahead.delete(k);
+      }
+      this.ahead.set(k, { to: b, buffer });
+      this.aheadBytes += buffer.byteLength;
+      for (const [ok, e] of this.ahead) {
+        if (this.aheadBytes <= AHEAD_BUDGET) {
+          break;
+        }
+        this.ahead.delete(ok);
+        this.aheadBytes -= e.buffer.byteLength;
+      }
+      this.failed.delete(key);
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError" || gen !== this.gen) {
+        return;
+      }
+      // The delta loads the normal way when playback gets there.
+      const f = this.failed.get(key);
+      this.failed.set(key, { at: this.now(), n: (f?.n ?? 0) + 1 });
+    }
+  }
+
+  /** Timelapse: loads a later version's full tile as its own texture (drawn from its time on). */
+  private async loadAheadFull(dsId: string, want: Want, z: number, x: number, y: number, signal: AbortSignal, gen: number): Promise<void> {
+    try {
+      await this.loadFull(dsId, want, z, x, y, signal, gen);
+      this.failed.delete(want.key);
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError" || gen !== this.gen) {
+        return;
+      }
+      if (err instanceof HttpError && err.status === 404) {
+        this.missing.set(want.key, this.now());
+      } else {
+        const f = this.failed.get(want.key);
+        this.failed.set(want.key, { at: this.now(), n: (f?.n ?? 0) + 1 });
+      }
+    }
+  }
+
+  /** Takes a delta body fetched ahead, if there is one for exactly a-b. */
+  private takeAhead(tk: string, a: number, b: number): ArrayBuffer | null {
+    const k = `${tk}@${a}`;
+    const e = this.ahead.get(k);
+    if (!e || e.to !== b) {
+      return null;
+    }
+    this.ahead.delete(k);
+    this.aheadBytes -= e.buffer.byteLength;
+    return e.buffer;
+  }
+
+  private clearAhead(): void {
+    this.ahead.clear();
+    this.aheadBytes = 0;
   }
 
   private async fetchBody(kind: "tile" | "delta" | "palette", url: (s: UrlSource) => string, direct: () => Promise<ArrayBuffer>, signal: AbortSignal, live = false): Promise<{ buffer: ArrayBuffer; ms: number; rgba?: Uint8ClampedArray }> {
@@ -803,37 +1116,32 @@ export class TerrainEngine {
   }
 
   private async loadDelta(dsId: string, base: TexRec, want: Want, x: number, y: number, signal: AbortSignal, gen: number): Promise<boolean> {
-    const from = base.version!;
-    const to = want.version!;
-    const span = isUrlSource(this.source) ? this.source.deltaSpan : Number.POSITIVE_INFINITY;
-    const steps: [number, number][] = [];
-    if (span >= to - from) {
-      steps.push([from, to]);
-    } else {
-      for (let v = from; v < to; v += span) {
-        steps.push([v, Math.min(to, v + span)]);
-      }
-    }
+    const steps = this.deltaSteps(base.tile, base.version!, want.version!, this.deltaSpan());
     let cur = base;
     let curKey = `${base.tile}@${base.ver}`;
-    for (const [a, b] of steps) {
-      const t0 = this.now();
-      const { buffer, ms } = await this.fetchBody(
-        "delta",
-        s => s.tileDeltaUrl(dsId, x, y, a, b),
-        () => this.source.tileDelta(dsId, x, y, a, b, signal),
-        signal,
-      );
-      if (signal.aborted || gen !== this.gen) {
-        return true;
+    for (const { a, b } of steps) {
+      // Fetched ahead during a timelapse (counted then), else fetched now.
+      let buffer = this.takeAhead(base.tile, a, b);
+      if (!buffer) {
+        const t0 = this.now();
+        const r = await this.fetchBody(
+          "delta",
+          s => s.tileDeltaUrl(dsId, x, y, a, b),
+          () => this.source.tileDelta(dsId, x, y, a, b, signal),
+          signal,
+        );
+        if (signal.aborted || gen !== this.gen) {
+          return true;
+        }
+        buffer = r.buffer;
+        perfCount("tilesLoaded");
+        perfCount("bytesFetched", buffer.byteLength);
+        perfEvent("tile.loaded", { key: `${base.tile}@${a}-${b}`, bytes: buffer.byteLength, ms: Math.round(r.ms || this.now() - t0) });
       }
       const d = decodeTileDelta(buffer);
       if (d.header.x !== x || d.header.y !== y || d.header.from !== a || d.header.to !== b) {
         throw new Error(`delta ${a}-${b} for tile ${x},${y} has header ${d.header.x},${d.header.y} ${d.header.from}-${d.header.to}`);
       }
-      perfCount("tilesLoaded");
-      perfCount("bytesFetched", buffer.byteLength);
-      perfEvent("tile.loaded", { key: `${base.tile}@${a}-${b}`, bytes: buffer.byteLength, ms: Math.round(ms || this.now() - t0) });
       await this.ensurePalette(d.header.paletteVersion, signal);
       if (signal.aborted || gen !== this.gen) {
         return true;

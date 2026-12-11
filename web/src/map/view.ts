@@ -11,6 +11,7 @@ import { clampScale, fitCamera, screenToWorld, visibleWorld, worldToScreen, zoom
 import type { Seed } from "./boot.ts";
 import { createLoader, DirectLoader, type TileLoader } from "./loader.ts";
 import { defaultLiveDelay, LiveDelay } from "./delay.ts";
+import { BUFFER_LEAD_S, BUFFERING_SHOW_MS, LOAD_AHEAD_S, timelapseStep } from "./buffering.ts";
 import { Canvas2DRenderer } from "./render_2d.ts";
 import { GLRenderer } from "./render_gl.ts";
 import type { TileRenderer } from "./renderer.ts";
@@ -32,6 +33,8 @@ export interface MapViewState {
   time: TimeMs;
   live: boolean;
   playing: boolean;
+  /** Playing, but held back waiting for terrain to load (it does not run ahead of the data). */
+  buffering: boolean;
   /** Timelapse speed in map milliseconds per real second. */
   speed: number;
   /** Selectable time range [first, now]. */
@@ -125,6 +128,10 @@ export class MapView {
   private live = true;
   private time: TimeMs = 0;
   private playing = false;
+  /** performance.now() since when the timelapse has been held back (NaN: it is not). */
+  private heldSince = NaN;
+  /** Held back for BUFFERING_SHOW_MS: shown as buffering (a brief hold is not). */
+  private buffering = false;
   private speed = 3600_000;
   private liveDelay: number;
   private delaySlew = new LiveDelay();
@@ -504,7 +511,7 @@ export class MapView {
     const [lo, hi] = this.range();
     this.time = Math.min(hi, Math.max(lo, t));
     this.live = false;
-    this.engine.setTime(this.time, this.playing);
+    this.engine.setTime(this.time, this.playing, this.loadAheadMs());
     this.markState();
     this.invalidate();
   }
@@ -528,10 +535,17 @@ export class MapView {
       this.live = false;
     }
     this.playing = true;
-    this.engine.setTime(this.time, true);
+    this.heldSince = NaN;
+    this.buffering = false;
+    this.engine.setTime(this.time, true, this.loadAheadMs());
     this.lastFrameAt = 0;
     this.markState();
     this.invalidate();
+  }
+
+  /** How far ahead a timelapse loads, and how far behind the terrain may be, in map ms (buffering.ts). */
+  private loadAheadMs(): { aheadMs: number; leadMs: number } {
+    return { aheadMs: LOAD_AHEAD_S * this.speed, leadMs: BUFFER_LEAD_S * this.speed };
   }
 
   pause(): void {
@@ -715,11 +729,27 @@ export class MapView {
     this.lastFrameAt = now;
     if (this.playing && !this.live) {
       const [, hi] = this.range();
-      this.time += (dt / 1000) * this.speed;
+      // Like a video buffering, the timelapse does not run ahead of the loaded terrain
+      // (buffering.ts). The last frame's answer only counts for the time it was computed for.
+      const ready = this.lastResult && this.lastResult.time === this.time ? this.lastResult.readyUntil : -Infinity;
+      const step = timelapseStep(this.time, dt, this.speed, ready);
+      // Loads landing every few frames hold it back for a frame at a time; only a hold that
+      // lasts counts as buffering, so the indicator does not flicker.
+      if (!step.buffering) {
+        this.heldSince = NaN;
+      } else if (Number.isNaN(this.heldSince)) {
+        this.heldSince = now;
+      }
+      const buffering = step.buffering && now - this.heldSince >= BUFFERING_SHOW_MS;
+      if (buffering !== this.buffering) {
+        this.buffering = buffering;
+        perfEvent(buffering ? "timelapse.buffering" : "timelapse.resume", { t: Math.round(this.time) });
+      }
+      this.time = step.time;
       if (this.time >= hi) {
         this.goLive();
       } else {
-        this.engine.setTime(this.time, true);
+        this.engine.setTime(this.time, true, this.loadAheadMs());
       }
       this.markState();
     }
@@ -815,6 +845,7 @@ export class MapView {
       time: this.displayTime(),
       live: this.live,
       playing: this.playing,
+      buffering: this.playing && this.buffering,
       speed: this.speed,
       range: this.range(),
       renderer: this.renderer.kind,

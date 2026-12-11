@@ -72,6 +72,8 @@ The viewer exposes `window.__tsdbPerf` (type `TsdbPerf` in `web/src/api/types.ts
 | `view.full` | every visible tile at the target level shows its own data | `{tiles}` |
 | `time.change` | the displayed time changes (scrub, play, live step) | `{t}` |
 | `timelapse.frame` | a timelapse frame is drawn | `{t, ms}` |
+| `timelapse.buffering` | a timelapse has been held back waiting for terrain to load for 400 ms | `{t}` |
+| `timelapse.resume` | it runs at full speed again | `{t}` |
 | `movers.frame` | the mover layer drew a frame | `{movers, ms}` |
 | `longtask` | a main-thread task over 50 ms was observed | `{ms}` |
 

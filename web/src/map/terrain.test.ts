@@ -440,6 +440,229 @@ test("static latest: today's timeline answers when the newest data is days old",
   assert.ok(renderer.live().some(t => t.pixels.every((p, i) => p === want[i])), "the latest version is drawn");
 });
 
+test("timelapse from the start of a page opened at the end never draws the end state", async () => {
+  const { engine, catalog, ds, server, data, renderer } = await setup({ bounds: [0, 0, 0, 0], versions: 4, coarse: 0 });
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  // Which version's pixels the frame drew ("none" when nothing was drawn).
+  const drawn = (): string => {
+    const d = renderer.lastDraws.filter(c => c.sw === 512);
+    if (d.length !== 1) {
+      return d.length === 0 ? "none" : `${d.length} draws`;
+    }
+    const px = (d[0].tex as FakeTexture).pixels;
+    const i = v.findIndex(ver => ver.pixels.length === px.length && ver.pixels.every((x, j) => x === px[j]));
+    return i >= 0 ? `v${i + 1}` : "unknown";
+  };
+  engine.setDatastore(catalog, ds);
+  // The page opens at the end: version 4 is loaded and drawn.
+  engine.setTime(v[3].t);
+  await settle(engine, cam, vp);
+  // Play from the start while the network is slow: each load finishes after the timelapse has moved on.
+  const holdTiles = server.hold(/\/tile\//);
+  const holdDeltas = server.hold(/\/tiledelta\//);
+  try {
+    engine.setTime(v[0].t, true);
+    await spin(engine, cam, 30, vp);
+    assert.equal(drawn(), "none", "version 4 is in the future of version 1: not drawn while playing");
+    engine.setTime(v[1].t, true);
+    holdTiles();
+    // Version 1 arrives while version 2 is wanted (its delta is held).
+    await spin(engine, cam, 60, vp);
+    assert.equal(drawn(), "v1", "version 1, the closest loaded version at or before 2, is drawn");
+  } finally {
+    // Also on failure: a load still in flight would keep the mock server from stopping.
+    holdTiles();
+    holdDeltas();
+    await settle(engine, cam, vp);
+  }
+  assert.equal(drawn(), "v2");
+  // Paused scrubbing still prefers the closest older version, and draws a newer one rather than nothing.
+  engine.setTime(v[0].t);
+  const r = engine.frame(cam, vp);
+  await settle(engine, cam, vp);
+  assert.equal(r.draws.length, 1, "paused: the newer version 2 is drawn while version 1 loads");
+});
+
+test("readyUntil: how long the drawn terrain stays right (timelapse buffering)", async () => {
+  const { engine, catalog, ds, server, data } = await setup({ bounds: [0, 0, 0, 0], versions: 3, coarse: 0 });
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  engine.setDatastore(catalog, ds);
+  // Before the tile has data: drawing nothing is right until its first version.
+  engine.setTime(v[0].t - 1000);
+  assert.equal((await settle(engine, cam, vp)).readyUntil, v[0].t);
+  engine.setTime(v[0].t);
+  assert.equal((await settle(engine, cam, vp)).readyUntil, v[1].t, "version 1 is right until version 2");
+  // Playing on while version 2 loads: version 1 is still drawn, which was right only until v[1].t.
+  const holdTiles = server.hold(/\/tile\//);
+  const holdDeltas = server.hold(/\/tiledelta\//);
+  let behind: FrameResult;
+  try {
+    engine.setTime(v[1].t + 5000, true);
+    behind = await spin(engine, cam, 30, vp);
+  } finally {
+    holdTiles();
+    holdDeltas();
+    await settle(engine, cam, vp);
+  }
+  assert.equal(behind.readyUntil, v[1].t);
+  assert.equal(behind.time, v[1].t + 5000);
+  assert.equal(engine.frame(cam, vp).readyUntil, v[2].t, "caught up");
+  engine.setTime(v[2].t, true);
+  assert.equal((await settle(engine, cam, vp)).readyUntil, Infinity, "the last version");
+  // Before the day's timeline is known: not ready.
+  engine.setDatastore({ ...catalog }, null);
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[0].t, true);
+  assert.equal(engine.frame(cam, vp).readyUntil, -Infinity);
+  await settle(engine, cam, vp);
+});
+
+for (const kind of ["static", "server"] as const) {
+  test(`timelapse loads ahead (${kind}): deltas due soon are fetched early and applied only when playback gets there`, async () => {
+    const { engine, catalog, ds, server, data, renderer } = await setup({ bounds: [0, 0, 0, 0], versions: 6, coarse: 0 }, kind);
+    const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+    const cam = { x: 0, y: 0, scale: 1 };
+    const vp = { width: 512, height: 512, dpr: 1 };
+    const drawn = (): string => {
+      const px = (renderer.lastDraws[0]?.tex as FakeTexture | undefined)?.pixels;
+      const i = px ? v.findIndex(ver => ver.pixels.length === px.length && ver.pixels.every((x, j) => x === px[j])) : -1;
+      return i >= 0 ? `v${i + 1}` : "none";
+    };
+    const deltas = () => server.requests(/\/tiledelta\//).map(l => l.path.replace(/^.*\//, ""));
+    engine.setDatastore(catalog, ds);
+    engine.setTime(v[0].t);
+    await settle(engine, cam, vp);
+    server.clearLog();
+    // Playing at version 1, looking ahead to version 4.
+    const ahead = { aheadMs: v[3].t - v[0].t, leadMs: 0 };
+    engine.setTime(v[0].t, true, ahead);
+    await settle(engine, cam, vp);
+    assert.deepEqual(deltas().sort(), ["1-2.bin", "2-3.bin", "3-4.bin"], "the next three deltas are fetched ahead");
+    assert.equal(drawn(), "v1", "and not applied yet");
+    // Playback reaches version 3: applied from memory, no request; version 5 is fetched ahead now.
+    server.clearLog();
+    engine.setTime(v[2].t, true, ahead);
+    const r = await settle(engine, cam, vp);
+    assert.equal(drawn(), "v3");
+    assert.equal(r.readyUntil, v[3].t);
+    assert.deepEqual(deltas().sort(), ["4-5.bin", "5-6.bin"], "only the deltas beyond what was loaded ahead");
+    assert.equal(tileReqs(server).length, 0, "no full tile");
+    // Paused: nothing loads ahead.
+    server.clearLog();
+    engine.setTime(v[3].t, false, ahead);
+    await settle(engine, cam, vp);
+    assert.equal(drawn(), "v4");
+    assert.deepEqual(deltas(), []);
+  });
+}
+
+test("timelapse loads ahead: versions changing faster than the samples load as sampled full tiles", async () => {
+  // Versions every minute from t0 + 1 min; t0 is a multiple of the 8 min sample step below,
+  // so the samples fall on versions 8, 16, 24, ...
+  const { engine, catalog, ds, server, data, renderer } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static");
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const step = v[1].t - v[0].t;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  const drawn = (): string => {
+    const px = (renderer.lastDraws[0]?.tex as FakeTexture | undefined)?.pixels;
+    const i = px ? v.findIndex(ver => ver.pixels.length === px.length && ver.pixels.every((x, j) => x === px[j])) : -1;
+    return i >= 0 ? `v${i + 1}` : "none";
+  };
+  const fullTiles = () => tileReqs(server).map(l => Number(l.path.replace(/^.*\/(\d+)\.bin$/, "$1"))).sort((a, b) => a - b);
+  const deltas = () => server.requests(/\/tiledelta\//).map(l => l.path.replace(/^.*\//, ""));
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[0].t);
+  await settle(engine, cam, vp);
+  server.clearLog();
+  // 64 versions in the look-ahead: one sample every 8 versions (and one past the end, version
+  // 72 = the last, 70), too far apart for delta chains.
+  const ahead = { aheadMs: 64 * step, leadMs: 8 * step };
+  engine.setTime(v[0].t, true, ahead);
+  await settle(engine, cam, vp);
+  assert.deepEqual(fullTiles(), [8, 16, 24, 32, 40, 48, 56, 64, 70]);
+  assert.deepEqual(deltas(), []);
+  // Version 12 is due: four deltas from version 8 reach it, so it loads (and shows) at once;
+  // the samples loaded before are used: no full tile loads.
+  server.clearLog();
+  engine.setTime(v[11].t, true, ahead);
+  await settle(engine, cam, vp);
+  assert.equal(drawn(), "v12");
+  assert.deepEqual(deltas().slice(0, 4), ["8-9.bin", "9-10.bin", "10-11.bin", "11-12.bin"]);
+  assert.deepEqual(fullTiles(), []);
+  // Version 23 is due: 7 versions past the loaded version 16, which was right until less than
+  // the lead ago. No full tile chases version 23; version 16 stays until the next sample (24).
+  server.clearLog();
+  engine.setTime(v[22].t, true, ahead);
+  // (Not settle: the tile is deliberately not at its due version.)
+  const r = await spin(engine, cam, 100, vp);
+  assert.equal(engine.stats().inFlight + engine.stats().queued, 0);
+  assert.equal(drawn(), "v16");
+  assert.equal(r.readyUntil, v[16].t);
+  assert.ok(!fullTiles().includes(23) && !deltas().some(d => d.endsWith("-23.bin")), "version 23 is not loaded");
+});
+
+test("timelapse loads ahead: a look-ahead load in flight is not aborted when sooner work shows up", async () => {
+  const { engine, catalog, ds, server, data } = await setup({ bounds: [0, 0, 0, 0], versions: 70, coarse: 0 }, "static", { maxInFlight: 2 });
+  const v = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!.versions;
+  const step = v[1].t - v[0].t;
+  const cam = { x: 0, y: 0, scale: 1 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[0].t);
+  await settle(engine, cam, vp);
+  perf().reset();
+  const ahead = { aheadMs: 64 * step, leadMs: 8 * step };
+  const hold = server.hold(/\/tile\//);
+  try {
+    // One look-ahead slot: version 8's full tile is in flight...
+    engine.setTime(v[0].t, true, ahead);
+    await spin(engine, cam, 40, vp);
+    assert.deepEqual(events("tile.request").map(e => e.detail?.key), ["0/0/0@8"]);
+    // ...when playback passes version 8: the look-ahead now wants version 16 first.
+    engine.setTime(v[9].t, true, ahead);
+    await spin(engine, cam, 40, vp);
+    assert.deepEqual(events("tile.abort"), [], "version 8 keeps loading");
+  } finally {
+    hold();
+  }
+  await spin(engine, cam, 100, vp);
+  assert.equal(events("tile.abort").length, 0);
+});
+
+test("timelapse loads ahead: coarse levels load the next full tile as its own texture, drawn from its time on", async () => {
+  const { engine, catalog, ds, server, data, renderer } = await setup({ bounds: [0, 0, 1, 1], versions: 3, coarse: 1 });
+  const st = [...data.stores.values()][0];
+  const v = st.tiles.get(tk(-1, 0, 0))!.versions;
+  assert.equal(v.length, 3);
+  const cam = { x: 256, y: 256, scale: 0.5 };
+  const vp = { width: 512, height: 512, dpr: 1 };
+  engine.setDatastore(catalog, ds);
+  engine.setTime(v[0].t);
+  const first = await settle(engine, cam, vp);
+  assert.equal(first.z, -1);
+  server.clearLog();
+  engine.setTime(v[0].t, true, { aheadMs: v[1].t - v[0].t, leadMs: 0 });
+  await settle(engine, cam, vp);
+  assert.deepEqual(tileReqs(server).map(l => l.path.replace(/^.*tile\/[^/]+\//, "")), ["-1/0/0/2.bin"], "version 2 is loaded ahead");
+  const before = renderer.lastDraws[0].tex;
+  engine.setTime(v[0].t + 1, true, { aheadMs: v[1].t - v[0].t, leadMs: 0 });
+  engine.render(vp, engine.frame(cam, vp));
+  assert.equal(renderer.lastDraws[0].tex, before, "version 1 is still drawn before version 2's time");
+  server.clearLog();
+  engine.setTime(v[1].t, true);
+  const r = engine.frame(cam, vp);
+  engine.render(vp, r);
+  assert.equal(r.full, r.visible, "version 2 is drawn at once");
+  assert.notEqual(renderer.lastDraws[0].tex, before);
+  await settle(engine, cam, vp);
+  assert.equal(tileReqs(server).length, 0);
+});
+
 test("a newer version that 404s still shows the older loaded version", async () => {
   const { engine, catalog, ds, server, data } = await setup({ bounds: [0, 0, 0, 0], versions: 2, coarse: 0 });
   const tile = [...data.stores.values()][0].tiles.get(tk(0, 0, 0))!;

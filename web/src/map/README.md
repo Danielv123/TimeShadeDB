@@ -21,7 +21,7 @@ hooks) and `layer.ts` (`MapLayer`).
 | `render_2d.ts` | Canvas2D: 512x512 RGBA canvas per tile through a 65,536-entry lookup table |
 | `renderer.ts` | Renderer interface, lookup tables, pixel snapping |
 | `control.ts` | `window.__tsdbControl`, adapted from `MapView` |
-| `camera.ts`, `lru.ts`, `clock.ts`, `delay.ts` | Camera math, byte-bounded LRU, data clock (`X-TSDB-Now`, `catalog.now`), the slewed live delay |
+| `camera.ts`, `lru.ts`, `clock.ts`, `delay.ts`, `buffering.ts` | Camera math, byte-bounded LRU, data clock (`X-TSDB-Now`, `catalog.now`), the slewed live delay, the timelapse step that waits for terrain |
 | `testing/` | Node-only helpers (excluded from `tsc`): TSV3/TSD3/TSP3 encoders and synthetic data, a mock server (live and static layouts, gzip, optional HTTP/2, holds, request log), an illisis-export loader, `serve.ts`, `bench.ts`, `browsercheck.ts` |
 
 ## How a frame works
@@ -37,9 +37,12 @@ hooks) and `layer.ts` (`MapLayer`).
    latest, or any time after the newest data, a loaded timeline of a later day also answers
    (its `v0` is the version at the newest data), so the timeline of today that start-up
    fetches on a static export is used even when the newest data is days old.
-3. For each visible tile at its wanted version: draw its texture, else (in this order) an
-   older version of the same tile, its nearest loaded ancestor (sub-rectangle, scaled up) or
-   loaded descendants (one and two levels down, scaled down). Tiles with no data count as
+3. For each visible tile at its wanted version: draw its texture, else (in this order) another
+   loaded version of the same tile, its nearest loaded ancestor (sub-rectangle, scaled up) or
+   loaded descendants (one and two levels down, scaled down). The stand-in version is the
+   newest one at or before the wanted version; only when there is none does a newer one
+   stand in, and never during a timelapse (a page opened at the end and played from the start
+   would show the end state until every tile caught up). Tiles with no data count as
    complete. A wanted version that answers 404 counts as complete for 30 s, and the older
    data is still drawn.
 4. Requests: visible tiles (by distance from the centre), then the ring, then the parent level
@@ -48,7 +51,23 @@ hooks) and `layer.ts` (`MapLayer`).
    is loaded moves forward with `tiledelta` (`texSubImage2D` on 32x32 chunks); static exports
    chain consecutive deltas (up to 4).
 5. While playing a timelapse a tile keeps its in-flight load (no restart on every step) and
-   continues from it with a delta; scrubbing replaces it.
+   continues from it with a delta; scrubbing replaces it. Each frame also reports
+   `readyUntil`: the time up to which every visible tile shows the right data (from the
+   day's timeline: when the data of the version a tile shows, or of no data, next changes).
+   Like a video buffering, `MapView` does not let a timelapse run more than 0.5 s of
+   playback past it (`buffering.ts`): playback slows down or holds (`state.buffering`, the
+   play button pulses, after 400 ms) until the tiles catch up.
+   It also loads the next 2 s of playback ahead (`planAhead`), at the lowest priority, on at
+   most half the request slots, soonest first; a look-ahead load in flight is never aborted
+   for a sooner one. Per visible tile it takes the versions due at 8 evenly spaced times on
+   a fixed grid (every version, when they change slower than that). Each loads as deltas
+   from the previous sample when that takes at most 4 requests (static exports; any span
+   up to 256 versions on the server), else as a full tile. Delta bodies are kept in memory
+   (up to 8 MiB) and applied only when playback reaches their version, since applying one
+   patches the texture on screen; full tiles are separate textures, not drawn before their
+   time. A tile whose due version only a full tile would bring, while the version on screen
+   is less than 0.5 s of playback old, leaves it to the look-ahead rather than chase every
+   version with full tiles.
 6. Textures live in a GPU-byte LRU (default 160 MiB); what the frame draws is pinned.
 
 Requests are planned in a microtask as soon as data arrives (not on the next animation
@@ -129,7 +148,8 @@ view.setTime(t); view.goLive(); view.play(3_600_000); view.setLayers(["movers"])
   budget, datastore switches, no spurious aborts under microtask planning, today's timeline
   answering latest on a static export with old data, a 404 version still drawing the older
   one, the perf counters, one palette fetch across a datastore switch;
-- `control.test.ts` and `delay.test.ts`: the `TsdbControl` adapter and the live delay slew;
+- `control.test.ts`, `delay.test.ts` and `buffering.test.ts`: the `TsdbControl` adapter, the
+  live delay slew and the timelapse buffering step;
 - `boot.test.ts`: the `index.html` early-start script computes exactly what `boot.ts` would
   (600 random URLs and viewports), and `boot()` adopts it.
 

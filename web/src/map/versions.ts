@@ -177,6 +177,59 @@ export class TimelineVersions implements VersionResolver {
     this.load(range.z, day);
   }
 
+  /**
+   * When the data of a tile first moves past version `shown` (0: no data), at or after the
+   * start of the day that answers the target; the day's start when it begins past `shown`
+   * already, Infinity when nothing that day does, undefined while that day's timeline loads.
+   * Drawing `shown` is right until then (timelapse buffering, TerrainEngine.readyUntil).
+   */
+  changeAfter(z: number, x: number, y: number, shown: Version): TimeMs | undefined {
+    const e = this.entryFor(z, this.effectiveTime());
+    if (e === null) {
+      return Infinity;
+    }
+    if (!e?.tiles) {
+      return undefined;
+    }
+    const tile = e.tiles.get(tileKey(z, x, y));
+    if (!tile) {
+      return Infinity;
+    }
+    if (tile.v0 > shown) {
+      return Date.parse(`${e.date}T00:00:00Z`);
+    }
+    // Versions only grow over the day: the first point past `shown`.
+    const pts = tile.points;
+    let lo = 0;
+    let hi = pts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pts[mid][1] > shown) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return lo < pts.length ? pts[lo][0] : Infinity;
+  }
+
+  /**
+   * The version of a tile at time t (0: no data), from the day that answers the target (a
+   * timelapse looks ahead with it; later days are not consulted). Undefined while that day's
+   * timeline loads.
+   */
+  versionAt(z: number, x: number, y: number, t: TimeMs): Version | undefined {
+    const e = this.entryFor(z, this.effectiveTime());
+    if (e === null) {
+      return 0;
+    }
+    if (!e?.tiles) {
+      return undefined;
+    }
+    const tile = e.tiles.get(tileKey(z, x, y));
+    return tile ? timelineVersionAt(tile, t) : 0;
+  }
+
   /** Adds a timeline fetched elsewhere (boot.ts), unless that day is already loaded. */
   seed(res: TimelineResponse): void {
     if (res.ds !== this.ds.id) {

@@ -273,6 +273,28 @@ select {
   font-size: 14px;
 }
 
+/* The timelapse waits for terrain to load. */
+.playButton.buffering {
+  border-color: var(--color-primary);
+  animation: buffering 1s ease-in-out infinite alternate;
+}
+
+@keyframes buffering {
+  from {
+    box-shadow: 0 0 0 0 transparent;
+  }
+  to {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 35%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .playButton.buffering {
+    animation: none;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 35%, transparent);
+  }
+}
+
 .timeSlider {
   flex: 1 1 auto;
   min-width: 80px;
