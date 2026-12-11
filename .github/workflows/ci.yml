@@ -101,3 +101,28 @@ jobs:
       - name: Test
         working-directory: clusterio
         run: npm test
+
+  # The plugin's TypeScript build with the strict node_modules pnpm gives it in a Clusterio checkout, where only direct
+  # dependencies resolve. The versions come from package-lock.json through pnpm import.
+  clusterio-plugin-pnpm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install the plugin's dependencies with pnpm
+        working-directory: clusterio
+        run: |
+          npx --yes pnpm@10.34.5 import
+          npx --yes pnpm@10.34.5 install --frozen-lockfile --ignore-scripts
+
+      - name: Build
+        working-directory: clusterio
+        run: npx --yes pnpm@10.34.5 run build:node
