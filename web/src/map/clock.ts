@@ -44,6 +44,19 @@ export class DataClock {
     this.anchorPerf = this.perf();
   }
 
+  /**
+   * Records a server "now" that can only move the clock forward. For a static export's
+   * `catalog.json`: its `now` stays the same until the next publish round and is older than
+   * the round's end, so one behind the running clock is never a clock reset.
+   */
+  advance(now: TimeMs): void {
+    if (!Number.isFinite(now) || (this.anchorMs !== null && now <= this.now())) {
+      return;
+    }
+    this.anchorMs = now;
+    this.anchorPerf = this.perf();
+  }
+
   /** Map-clock ms now. Falls back to Date.now() before the first observation. */
   now(): TimeMs {
     if (this.anchorMs === null) {

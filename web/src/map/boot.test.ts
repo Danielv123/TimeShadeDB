@@ -8,6 +8,7 @@ import { runInNewContext } from "node:vm";
 
 import { datastoreId } from "../api/grid.ts";
 import { boot, requestedSource, seedPath, seedRequest, urlDatastore, urlScale, type EarlyRequests } from "./boot.ts";
+import { StaticSource } from "./sources.ts";
 import { syntheticDataset } from "./testing/dataset.ts";
 import { MockServer } from "./testing/mockserver.ts";
 
@@ -174,6 +175,9 @@ test("boot adopts early static requests: catalog.json and today's timeline", asy
   assert.equal(server.requests(/\/static\/catalog\.json$/).length, 1);
   assert.equal(server.requests(/\/static\/timeline\//).length, 1);
   assert.equal(server.requests(/\/api\/v3\//).length, 0, "no probing of the live API");
+  // The adopted catalog counts as read: an older catalog.json later does not replace it.
+  assert.ok(r.source instanceof StaticSource);
+  assert.equal(r.source.keepNewest({ ...r.catalog, now: r.catalog.now - 1 }), r.catalog);
 });
 
 test("history links seed the day's timeline; boot without early requests; static fallback", async () => {
